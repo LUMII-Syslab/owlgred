@@ -1,0 +1,184 @@
+<template name="exportDiagramOWLGrEd">
+    <style>
+        #owlgred-export-diagram .modal-dialog {
+            width: 560px;
+            max-width: calc(100% - 24px);
+            margin: 20px auto;
+        }
+
+        #owlgred-export-diagram .modal-content {
+            display: flex;
+            flex-direction: column;
+            max-height: calc(100vh - 40px);
+            overflow: hidden;
+            background: #fff;
+        }
+
+        #owlgred-export-diagram .modal-header,
+        #owlgred-export-diagram .modal-body,
+        #owlgred-export-diagram .modal-footer {
+            padding: 16px 24px;
+        }
+
+        #owlgred-export-diagram .modal-header,
+        #owlgred-export-diagram .modal-footer {
+            flex: 0 0 auto;
+        }
+
+        #owlgred-export-diagram .modal-title {
+            margin: 0;
+            color: #253247;
+            font-size: 21px;
+            font-weight: 600;
+            line-height: 1.4;
+        }
+
+        #owlgred-export-diagram .modal-body {
+            min-height: 0;
+            overflow-y: auto;
+            color: #344054;
+            font-size: 14px;
+            line-height: 1.5;
+        }
+
+        #owlgred-export-diagram label,
+        #owlgred-export-diagram legend {
+            color: #253247;
+            font-weight: 600;
+        }
+
+        #owlgred-export-diagram legend {
+            margin-bottom: 6px;
+            border: 0;
+            font-size: 14px;
+        }
+
+        #owlgred-export-diagram .owlgred-export-qualifiers {
+            min-width: 0;
+            padding: 12px 16px;
+            border: 1px solid #b8c7da;
+            border-radius: 6px;
+            background: #f5f8fc;
+        }
+
+        #owlgred-export-diagram .owlgred-export-qualifiers label {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            margin: 0 0 6px;
+            font-weight: 400;
+        }
+
+        #owlgred-export-diagram .owlgred-export-qualifiers input[type="radio"] {
+            position: static !important;
+            display: inline-block !important;
+            visibility: visible !important;
+            opacity: 1 !important;
+            width: 14px !important;
+            height: 14px !important;
+            margin: 0 !important;
+            appearance: auto !important;
+            clip: auto !important;
+            clip-path: none !important;
+            transform: none !important;
+        }
+
+        #owlgred-export-diagram .owlgred-export-qualifiers input + span::before,
+        #owlgred-export-diagram .owlgred-export-qualifiers input + span::after {
+            content: none !important;
+        }
+
+        #owlgred-export-diagram .owlgred-export-qualifiers input:disabled + span {
+            color: #687486;
+        }
+
+        #owlgred-export-diagram .help-block {
+            margin-bottom: 0;
+            color: #596579;
+            font-size: 12px;
+            line-height: 1.5;
+        }
+
+        #owlgred-export-diagram .modal-footer .btn {
+            min-height: 38px;
+            padding: 8px 16px;
+            font-size: 14px;
+        }
+
+        @media (max-width: 580px) {
+            #owlgred-export-diagram .modal-dialog { margin: 12px auto; }
+            #owlgred-export-diagram .modal-content { max-height: calc(100vh - 24px); }
+            #owlgred-export-diagram .modal-header,
+            #owlgred-export-diagram .modal-body,
+            #owlgred-export-diagram .modal-footer { padding: 14px 16px; }
+        }
+    </style>
+
+    <div id="owlgred-export-diagram" class="modal fade" tabindex="-1"
+         role="dialog" aria-labelledby="owlgred-export-title">
+        <div class="modal-dialog" role="document">
+            <form id="owlgred-export-form" class="modal-content">
+                <div class="modal-header">
+                    <button type="button" class="close" data-dismiss="modal" aria-label="Close" disabled={{exporting}}>&times;</button>
+                    <h4 id="owlgred-export-title" class="modal-title">Export diagram</h4>
+                </div>
+
+                <div class="modal-body">
+                    <div class="form-group">
+                        <label for="owlgred-export-format">Format</label>
+                        <select id="owlgred-export-format" class="form-control" disabled={{exporting}}>
+                            {{#each formatGroups}}
+                                <optgroup label="{{name}}">
+                                    {{#each formats}}
+                                        <option value="{{id}}">{{name}}</option>
+                                    {{/each}}
+                                </optgroup>
+                            {{/each}}
+                        </select>
+                    </div>
+
+                    <fieldset class="form-group" disabled={{exporting}} aria-describedby="owlgred-export-qualifier-hint">
+                        <legend>Qualifier encoding</legend>
+                        <div class="owlgred-export-qualifiers">
+                            <label>
+                                <input id="owlgred-export-annotations" type="radio" name="owlgred-export-encoding" checked>
+                                <span>OWL 2 annotations</span>
+                            </label>
+                            <label>
+                                <input id="owlgred-export-rdf12" type="radio" name="owlgred-export-encoding">
+                                <span>RDF 1.2 reification</span>
+                            </label>
+                            <p id="owlgred-export-qualifier-hint" class="help-block">
+                                {{#if rdf12Selected}}
+                                    Choose an N3.js format for RDF 1.2 qualifiers.
+                                {{else}}
+                                    Applies to property and property assertion qualifiers.
+                                {{/if}}
+                            </p>
+                        </div>
+                    </fieldset>
+
+                    <div class="form-group">
+                        <label for="owlgred-export-filename">File name</label>
+                        <div class="input-group">
+                            <input id="owlgred-export-filename" class="form-control" type="text" autocomplete="off"
+                                   aria-describedby="owlgred-export-extension" disabled={{exporting}}>
+                            <span id="owlgred-export-extension" class="input-group-addon">.{{fileExtension}}</span>
+                        </div>
+                    </div>
+
+                    {{#if exportError}}
+                        <div class="alert alert-danger" role="alert">{{exportError}}</div>
+                    {{/if}}
+                </div>
+
+                <div class="modal-footer">
+                    <button type="button" class="btn btn-default" data-dismiss="modal" disabled={{exporting}}>Cancel</button>
+                    <button type="submit" class="btn btn-primary" disabled={{exporting}}>
+                        {{#if exporting}}Exporting…{{else}}Export{{/if}}
+                    </button>
+                </div>
+            </form>
+        </div>
+    </div>
+</template>

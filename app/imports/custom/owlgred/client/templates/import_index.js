@@ -1,4 +1,5 @@
 import '/imports/custom/owlgred/client/templates/load_ontology_OWLGrEd.js'
+import '/imports/custom/owlgred/client/templates/export_diagram_OWLGrEd.js'
 
 import '/imports/custom/owlgred/client/templates/class_attributes_form_OWLGrEd.js'
 import '/imports/custom/owlgred/client/templates/add_attribute_form_OWLGrEd.js'

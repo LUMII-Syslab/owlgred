@@ -592,7 +592,7 @@ Meteor.methods({
           let obj = ax.axiom[2].value;
 		  const objLanguage = ax.axiom[3]?.language;
 
-          if (subj && pred && obj) {
+          if (subj && pred && obj != null) {
             if (objLanguage) {
 				store.add(subj, pred, $rdf.literal(obj, objLanguage));
 			} else {
@@ -1089,7 +1089,9 @@ Meteor.methods({
 		  }
 		}
 	  }
-	 return  store.serialize(null, format)
+    return format === 'application/rdf+xml'
+      ? serializeOntologyRdfXml(store)
+      : store.serialize(null, format);
 	  // return $rdf.serialize(null, store, BASE, format);
 	}
 });
@@ -1115,7 +1117,7 @@ const XSD_BUILTINS = new Set([
   "positiveInteger","negativeInteger",
   "long","int","short","byte",
   "unsignedLong","unsignedInt","unsignedShort","unsignedByte",
-  "double","boolean","dateTime","date","time",
+  "double","boolean","dateTime","date","time","token",
 ]);
 
 function unquote(astQuoted) {
@@ -1127,6 +1129,52 @@ function unquote(astQuoted) {
 }
 
 // --- Blank node helper (handles rdflib variations) ---
+// RDF/XML collection syntax only supports resources. Expand RDFLib
+// Collections to explicit RDF lists so literals in owl:oneOf survive.
+function serializeOntologyRdfXml(store) {
+  const statements = [];
+  const lists = new Map();
+  const first = $rdf.sym(RDF + "first");
+  const rest = $rdf.sym(RDF + "rest");
+  const nil = $rdf.sym(RDF + "nil");
+
+  function expand(term) {
+    if (term.termType !== "Collection") return term;
+    if (!term.elements.length) return nil;
+    if (lists.has(term.value)) return lists.get(term.value);
+    const nodes = term.elements.map(() => $rdf.blankNode());
+    lists.set(term.value, nodes[0]);
+    term.elements.forEach((item, index) => {
+      statements.push($rdf.st(nodes[index], first, expand(item)));
+      statements.push($rdf.st(nodes[index], rest, nodes[index + 1] ?? nil));
+    });
+    return nodes[0];
+  }
+
+  for (const {subject, predicate, object} of store.statements) {
+    statements.push($rdf.st(expand(subject), predicate, expand(object)));
+  }
+
+  const serializer = $rdf.Serializer(store);
+  serializer.suggestNamespaces(store.namespaces);
+  const originalRoots = serializer.rootSubjects.bind(serializer);
+  const blankSubjects = new Map(statements.filter(st => st.subject.termType === "BlankNode")
+    .map(st => [st.subject.toNT(), st.subject]));
+  // RDFLib 2.3.6 can nest a typed node element inside parseType="Resource".
+  // Write blank subjects separately and link them with rdf:nodeID instead.
+  serializer.rootSubjects = function (input) {
+    const stats = originalRoots(input);
+    for (const [id, subject] of blankSubjects) {
+      if (stats.rootsHash[id]) continue;
+      stats.incoming[subject] = [];
+      stats.rootsHash[id] = true;
+      stats.roots.push(subject);
+    }
+    return stats;
+  };
+  return serializer.statementsToXML(statements);
+}
+
 function BN($rdf) {
   if (typeof $rdf.blankNode === "function") return $rdf.blankNode();
   if (typeof $rdf.bnode === "function") return $rdf.bnode();
@@ -1237,7 +1285,7 @@ function datatypeToNode($rdf, dtAst, prefixes) {
 function literalToNode($rdf, litAst, prefixes) {
   switch (litAst.type) {
     case "stringNoLang":
-      return $rdf.literal(unquote(litAst.value));
+      return $rdf.literal(litAst.lexical ?? unquote(litAst.value));
     case "stringWithLang":
       // rdflib: lit(value, lang, datatype)
       return $rdf.lit(unquote(litAst.value), String(litAst.language || ""), undefined);
@@ -1439,8 +1487,13 @@ function classExpressionAstToRdflib($rdf, store, ast, { prefixes = {}, isObjectP
         case "IRI":
           // For data properties: integer -> xsd:integer (datatype context!)
           return iriAsDatatypeNode($rdf, sp.IRI, prefixes);
-        case "expression":
-          throw new Error("DataProperty filler cannot be an unknownExpression (class expression).");
+        case "expression": {
+          const { rangeTerm, statements } = dataRangeAstToRdflib(sp.expression, prefixes);
+          for (const {subject, predicate, object} of statements) {
+            store.add(subject, predicate, object, doc);
+          }
+          return rangeTerm;
+        }
         case "restriction":
           throw new Error("DataProperty filler cannot be an object restriction.");
         case "individualList":
@@ -1707,7 +1760,7 @@ function datatypeToTerm(dtAst, prefixes) {
 function literalToTerm(litAst, prefixes) {
   switch (litAst.type) {
     case "stringNoLang":
-      return $rdf.literal(unquote(litAst.value));
+      return $rdf.literal(litAst.lexical ?? unquote(litAst.value));
 
     case "stringWithLang":
       // rdflib: literal(value, lang) where lang is string
@@ -1758,11 +1811,11 @@ function dataRangeAstToRdflib(ast, prefixes = {}) {
   function asDataRange(node) {
     if (!node) throw new Error("Empty data range node");
 
-    if (node.grammarProduction === "dataDisjunction") return disjunction(node);
-    if (node.grammarProduction === "dataConjunction") return conjunction(node);
+    if (["dataDisjunction", "unknownDisjunction"].includes(node.grammarProduction)) return disjunction(node);
+    if (["dataConjunction", "unknownConjunction"].includes(node.grammarProduction)) return conjunction(node);
 
-    // allow passing primary directly
-    if (node.dataPrimaryType) return primary(node);
+    // A parenthesized filler has an unknown AST until its property kind is known.
+    if (node.dataPrimaryType || node.unknownPrimaryType) return primary(node);
 
     throw new Error("Unexpected node shape");
   }
@@ -1798,7 +1851,8 @@ function dataRangeAstToRdflib(ast, prefixes = {}) {
   function primary(node) {
     let inner;
 
-    switch (node.dataPrimaryType) {
+    const kind = node.dataPrimaryType ?? node.unknownPrimaryType;
+    switch (kind) {
       case "datatype":
         inner = datatypeToTerm(node.datatype, prefixes); // -> NamedNode (sym/namedNode)
         break;
@@ -1808,15 +1862,19 @@ function dataRangeAstToRdflib(ast, prefixes = {}) {
         break;
 
       case "literalList":
-        inner = dataOneOf(node.literalList);
+        inner = dataOneOf(node.literalList ?? node.list);
         break;
 
+      case "IRI":
+        inner = iriAsDatatypeTerm(node.IRI, prefixes);
+        break;
       case "dataRange":
-        inner = asDataRange(node.dataRange);
+      case "expression":
+        inner = asDataRange(node.dataRange ?? node.expression);
         break;
 
       default:
-        throw new Error("Unknown dataPrimaryType: " + node.dataPrimaryType);
+        throw new Error("Unsupported data range primary: " + kind);
     }
 
     if (node.negation === "true") {
@@ -1988,7 +2046,9 @@ function makeLiteral_RDFlib($rdf, ax) {
 
 function makeQualifierLiteral_RDFlib($rdf, ann) {
   const value = ann.value ?? "";
-  const type = ann.type;
+  if (ann.IRI != null) return $rdf.sym(ann.IRI);
+  if (ann.language) return $rdf.literal(value, ann.language);
+  const type = ann.type === "Annotation" ? undefined : ann.type;
 
   if (type === "http://www.w3.org/2001/XMLSchema#boolean") {
     const lexical = String(value).trim();

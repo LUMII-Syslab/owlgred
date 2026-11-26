@@ -1,4 +1,5 @@
-import { DataFactory, Writer } from 'n3';
+import { DataFactory, Writer, Store } from 'n3';
+import { convertLegacyQualifiers, OWLGRED_EXT, reifies } from './qualifiersRdf12_OWLGrEd.js';
 const { namedNode, literal, quad, blankNode } = DataFactory;
 
 let namespaceTable = {}
@@ -16,7 +17,8 @@ function guessFilenameN3(onto, format) {
     'text/turtle': 'ttl',
     'text/n3': 'n3',
     'application/n-triples': 'nt',
-    'application/trig': 'trig'
+    'application/trig': 'trig',
+    'application/n-quads': 'nq'
   };
 
   const ext = extMap[format] || 'ttl';
@@ -28,13 +30,154 @@ function mimeForFormatN3(format) {
     'text/turtle': 'text/turtle;charset=utf-8',
     'text/n3': 'text/n3;charset=utf-8',
     'application/n-triples': 'application/n-triples;charset=utf-8',
-    'application/trig': 'application/trig;charset=utf-8'
+    'application/trig': 'application/trig;charset=utf-8',
+    'application/n-quads': 'application/n-quads;charset=utf-8'
   };
 
   return mimeMap[format] || 'text/turtle;charset=utf-8';
 }
 
-function generateN3Syntax(onto, format, nsTable){
+
+function downloadN3(onto, format, writer, filename) {
+  writer.end((error, outputText) => {
+    if (error) throw error;
+    const blob = new Blob([outputText], {type: mimeForFormatN3(format)});
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = filename ?? guessFilenameN3(onto, format);
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(a.href);
+  });
+}
+
+const compactFormats = new Set(['text/turtle', 'application/trig', 'text/n3']);
+
+function serializationPrefixes(prefixes, rdf12) {
+  const result = Object.fromEntries(Object.entries(prefixes || {})
+    .map(([name, iri]) => [name === ':' ? '' : name, iri]));
+  const preferred = {owl: OWL, rdf: RDF, rdfs: RDFS, xsd: XSD};
+  if (rdf12) preferred.ex = OWLGRED_EXT;
+  for (const [name, iri] of Object.entries(preferred)) {
+    for (const alias of Object.keys(result)) {
+      if (result[alias] === iri) delete result[alias];
+    }
+    result[name] = iri;
+  }
+  if (result['']) {
+    // N3.js uses the last registered label for a namespace.
+    const base = result[''];
+    delete result[''];
+    result[''] = base;
+  }
+  return result;
+}
+
+function addCompactQuads(writer, quads) {
+  const outgoing = new Map();
+  const incoming = new Map();
+  const pinned = new Set();
+
+  function pin(term) {
+    if (term.termType === 'BlankNode') pinned.add(term.value);
+    if (term.termType === 'Quad') {
+      for (const part of [term.subject, term.predicate, term.object, term.graph]) pin(part);
+    }
+  }
+
+  for (const row of quads) {
+    const {subject, predicate, object, graph} = row;
+    if (subject.termType === 'BlankNode') {
+      if (!outgoing.has(subject.value)) outgoing.set(subject.value, []);
+      const rows = outgoing.get(subject.value);
+      if (predicate.equals(reifies)) rows.unshift(row);
+      else rows.push(row);
+    } else {
+      pin(subject);
+    }
+    if (object.termType === 'BlankNode') {
+      if (incoming.has(object.value)) pinned.add(object.value);
+      else incoming.set(object.value, graph);
+    } else {
+      pin(object);
+    }
+    pin(predicate);
+    pin(graph);
+  }
+
+  // A property list introduces a new node. It is safe only when the
+  // node has one incoming occurrence and all its statements are in that graph.
+  const inline = new Set();
+  const anonymousSubjects = new Set();
+  for (const id of new Set([...outgoing.keys(), ...incoming.keys()])) {
+    if (pinned.has(id)) continue;
+    const rows = outgoing.get(id) || [];
+    const graph = incoming.get(id) || rows[0].graph;
+    if (!rows.every(row => graph.equals(row.graph))) continue;
+    if (incoming.has(id)) inline.add(id);
+    else anonymousSubjects.add(id);
+  }
+
+  const written = new Set();
+  function objectTerm(term, depth = 0) {
+    if (term.termType !== 'BlankNode' || !inline.has(term.value)) return term;
+    // Keep very deep RDF structures readable and avoid an unbounded Writer term.
+    if (depth >= 8) {
+      inline.delete(term.value);
+      return term;
+    }
+    const rows = outgoing.get(term.value) || [];
+    const children = rows.map(row => {
+      written.add(row);
+      return {predicate: row.predicate, object: objectTerm(row.object, depth + 1)};
+    });
+    return writer.blank(children);
+  }
+
+  function write(row, subject, compactObjects) {
+    written.add(row);
+    writer.addQuad(subject, row.predicate,
+      compactObjects ? objectTerm(row.object) : row.object, row.graph);
+  }
+
+  for (const row of quads) {
+    if (written.has(row)) continue;
+    const {subject} = row;
+    if (subject.termType === 'BlankNode') {
+      if (inline.has(subject.value)) continue;
+      if (anonymousSubjects.has(subject.value)) {
+        const anonymous = writer.blank();
+        for (const child of outgoing.get(subject.value)) write(child, anonymous, true);
+        continue;
+      }
+    }
+    write(row, subject, true);
+  }
+  // Closed blank-node cycles have no entry point for an inline property list.
+  for (const row of quads) {
+    if (!written.has(row)) write(row, row.subject, false);
+  }
+}
+
+function writeN3Dataset(onto, format, prefixes, store, rdf12, filename) {
+  if (store.getGraphs(null, null, null).some(graph => graph.termType !== 'DefaultGraph') &&
+      !['application/trig', 'application/n-quads'].includes(format)) {
+    throw new Error('OWLGrEd export needs TriG or N-Quads to retain named graphs.');
+  }
+  const compact = compactFormats.has(format);
+  const writer = new Writer({
+    format,
+    ...(rdf12 ? {version: '1.2'} : {}),
+    ...(compact ? {prefixes: serializationPrefixes(prefixes, rdf12)} : {})
+  });
+  const quads = store.getQuads(null, null, null, null);
+  if (compact) addCompactQuads(writer, quads);
+  else writer.addQuads(quads);
+  downloadN3(onto, format, writer, filename);
+}
+
+function generateN3Syntax(onto, format, nsTable, {rdf12 = false, filename} = {}) {
 	namespaceTable = nsTable;
 	let ontology = onto.Ontology;
 	let classes = onto.Class;
@@ -73,20 +216,8 @@ function generateN3Syntax(onto, format, nsTable){
 
 
 
-	const { namedNode, quad, blankNode } = DataFactory;
 
-		// Create a Turtle writer
-		const writer = new Writer({ format: format, prefixes: {
-		  owl: 'http://www.w3.org/2002/07/owl#',
-		  rdfs: 'http://www.w3.org/2000/01/rdf-schema#'
-		}});
-
-		// writer.addPrefix('foaf', 'http://xmlns.com/foaf/0.1/');
-    for (const key of Object.keys(namespaceTable)){
-      if(key === ":")  writer.addPrefix("", namespaceTable[key]);
-      else writer.addPrefix(key, namespaceTable[key]);
-    }
-
+	const writer = new Store();
 
 	for (const key of Object.keys(ontology)) {
 		if(key === "iri"){
@@ -721,7 +852,7 @@ function generateN3Syntax(onto, format, nsTable){
 		let annotationValue = axiomObject.axiom[2]?.value;
 		let annotationLanguage = axiomObject.axiom[3]?.language;
 
-		if (classIRI && annotationType && annotationValue) {
+		if (classIRI && annotationType && annotationValue != null) {
 		  const lit = annotationLanguage
 			? literal(annotationValue, annotationLanguage)
 			: literal(annotationValue);
@@ -888,7 +1019,9 @@ function generateN3Syntax(onto, format, nsTable){
 
 		  // value literal (typed optional)
 		  let o;
-		  if (axiomObject.axiom[3] && axiomObject.axiom[3].type) {
+		  if (axiomObject.axiom[3]?.language) {
+			o = literal(axiomObject.axiom[2].value, axiomObject.axiom[3].language);
+		  } else if (axiomObject.axiom[3] && axiomObject.axiom[3].type) {
 			o = literal(axiomObject.axiom[2].value, namedNode(axiomObject.axiom[3].type));
 		  } else {
 			o = literal(axiomObject.axiom[2].value);
@@ -907,9 +1040,7 @@ function generateN3Syntax(onto, format, nsTable){
 		  writer.addQuad(quad(ax, namedNode(OWL + "annotatedTarget"), o));
 
 		  for (const a of ann) {
-			  const obj = a.type
-				? literal(a.value, namedNode(a.type))
-				: literal(a.value);
+			  const obj = qualifierObject(a);
 
 			  writer.addQuad(
 				quad(
@@ -941,9 +1072,7 @@ function generateN3Syntax(onto, format, nsTable){
 			const ann = axiomObject.axiom[4] && axiomObject.axiom[4].axiom;
 			if (Array.isArray(ann) && ann.length) {
 			  for (const a of ann) {
-				const obj = a.type
-				  ? literal(a.value, namedNode(a.type))
-				  : literal(a.value);
+				const obj = qualifierObject(a);
 				writer.addQuad(quad(neg, namedNode(a.axiomSymbol), obj));
 			  }
 			}
@@ -968,9 +1097,7 @@ function generateN3Syntax(onto, format, nsTable){
 			for (const a of annBlock) {
 			  const pred = namedNode(a.axiomSymbol);
 
-			  const obj = a.type
-				? literal(a.value, namedNode(a.type))
-				: literal(a.value);
+			  const obj = qualifierObject(a);
 
 			  writer.addQuad(quad(ax, pred, obj));
 			}
@@ -997,9 +1124,7 @@ function generateN3Syntax(onto, format, nsTable){
 		  const annBlock = axiomObject.axiom[3] && axiomObject.axiom[3].axiom;
 		  if (Array.isArray(annBlock) && annBlock.length) {
 			  for (const a of annBlock) {
-				const obj = a.type
-				  ? literal(a.value, namedNode(a.type))
-				  : literal(a.value);
+				const obj = qualifierObject(a);
 				writer.addQuad(quad(neg, namedNode(a.axiomSymbol), obj));
 			  }
 			}
@@ -1431,24 +1556,15 @@ function generateN3Syntax(onto, format, nsTable){
 		  // else console.log(result);
 		// });
 
-		writer.end((error, outputText) => {
-		  if (error) return console.error(error);
+		if (rdf12) convertLegacyQualifiers(writer, namespaceTable, true);
+		writeN3Dataset(onto, format, namespaceTable, writer, rdf12, filename);
 
-		  // Guess filename and MIME based on format
-		  const filename = guessFilenameN3(onto, format);
-		  const mime = mimeForFormatN3(format);
+}
 
-		  // Create a browser download
-		  const blob = new Blob([outputText], { type: mime });
-		  const a = document.createElement('a');
-		  a.href = URL.createObjectURL(blob);
-		  a.download = filename;
-		  document.body.appendChild(a);
-		  a.click();
-		  a.remove();
-		  URL.revokeObjectURL(a.href);
-		});
-
+function qualifierObject({IRI, language, type, value}) {
+  if (IRI) return namedNode(IRI);
+  if (language) return literal(value, language);
+  return type ? literal(value, namedNode(type)) : literal(value);
 }
 
 function rdfList(writer, items) {
@@ -1497,7 +1613,7 @@ const XSD_BUILTINS = new Set([
   "positiveInteger","negativeInteger",
   "long","int","short","byte",
   "unsignedLong","unsignedInt","unsignedShort","unsignedByte",
-  "double","boolean","dateTime","date","time",
+  "double","boolean","dateTime","date","time","token",
 ]);
 
 function dataRangeAstToN3(ast, prefixes = {}) {
@@ -1506,11 +1622,11 @@ function dataRangeAstToN3(ast, prefixes = {}) {
   function asDataRange(node) {
     if (!node) throw new Error("Empty data range node");
 
-    if (node.grammarProduction === "dataDisjunction") return disjunction(node);
-    if (node.grammarProduction === "dataConjunction") return conjunction(node);
+    if (["dataDisjunction", "unknownDisjunction"].includes(node.grammarProduction)) return disjunction(node);
+    if (["dataConjunction", "unknownConjunction"].includes(node.grammarProduction)) return conjunction(node);
 
-    // allow passing primary directly
-    if (node.dataPrimaryType) return primary(node);
+    // A parenthesized filler has an unknown AST until its property kind is known.
+    if (node.dataPrimaryType || node.unknownPrimaryType) return primary(node);
 
     throw new Error("Unexpected node shape");
   }
@@ -1537,7 +1653,8 @@ function dataRangeAstToN3(ast, prefixes = {}) {
 
   function primary(node) {
     let inner;
-    switch (node.dataPrimaryType) {
+    const kind = node.dataPrimaryType ?? node.unknownPrimaryType;
+    switch (kind) {
       case "datatype":
         inner = datatypeToTerm(node.datatype, prefixes);
         break;
@@ -1545,13 +1662,17 @@ function dataRangeAstToN3(ast, prefixes = {}) {
         inner = datatypeRestriction(node.restriction);
         break;
       case "literalList":
-        inner = dataOneOf(node.literalList);
+        inner = dataOneOf(node.literalList ?? node.list);
+        break;
+      case "IRI":
+        inner = iriAsDatatypeTerm(node.IRI, prefixes);
         break;
       case "dataRange":
-        inner = asDataRange(node.dataRange);
+      case "expression":
+        inner = asDataRange(node.dataRange ?? node.expression);
         break;
       default:
-        throw new Error("Unknown dataPrimaryType: " + node.dataPrimaryType);
+        throw new Error("Unsupported data range primary: " + kind);
     }
 
     if (node.negation === "true") {
@@ -1694,7 +1815,7 @@ function datatypeToTerm(dtAst, prefixes) {
 
 function literalToTerm(litAst, prefixes) {
   switch (litAst.type) {
-    case "stringNoLang": return literal(unquote(litAst.value));
+    case "stringNoLang": return literal(litAst.lexical ?? unquote(litAst.value));
     case "stringWithLang": return literal(unquote(litAst.value), String(litAst.language || ""));
     case "typed": return literal(unquote(litAst.value), datatypeToTerm(litAst.datatype, prefixes));
     case "integer": return literal(String(litAst.value), namedNode(XSD + "integer"));
@@ -1962,11 +2083,11 @@ function classExpressionAstToN3(ast, { prefixes = {}, isObjectProperty } = {}) {
         case "IRI":
           // Treat IRI as datatype IRI for data properties (as in your 'exactly 1 integer' example)
           return iriAsDatatypeTerm(sp.IRI, prefixes);
-        case "expression":
-          // Your somePrimary allows expression(...) but for data properties that would be a data range,
-          // while your unknownExpression grammar describes class-like expressions.
-          // Safer to reject (so you notice invalid Manchester).
-          throw new Error("DataProperty filler cannot be an unknownExpression (class expression).");
+        case "expression": {
+          const { rangeTerm, quads: rangeQuads } = dataRangeAstToN3(sp.expression, prefixes);
+          for (const statement of rangeQuads) quads.push(statement);
+          return rangeTerm;
+        }
         case "restriction":
           throw new Error("DataProperty filler cannot be an object restriction.");
         case "individualList":
@@ -2222,6 +2343,4 @@ export function addAnnotationAssertionWithAxiomAnnotationsN3(target, ax) {
 
 
 
-export {
-	generateN3Syntax
-}
+export { generateN3Syntax, FACET_MAP, iriAstToNamedNode, datatypeToTerm }

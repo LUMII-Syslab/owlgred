@@ -206,46 +206,8 @@
             "procedure": "Paste"
           },
           {
-            "item": "Save Ontology ...",
-            "procedure": "saveOntologyRDFLibTurtleOwlgred",
-            "subMenu": [
-              {
-                "item": "N3 Turtle",
-                "procedure": "saveOntologyN3TurtleOwlgred"
-              },
-              {
-                "item": "N3 n3",
-                "procedure": "saveOntologyN3n3Owlgred"
-              },
-              {
-                "item": "N3 n-triples",
-                "procedure": "saveOntologyN3ntriplesOwlgred"
-              },
-              {
-                "item": "N3 trig",
-                "procedure": "saveOntologyN3trigOwlgred"
-              },
-              {
-                "item": "RDFLib Turtle",
-                "procedure": "saveOntologyRDFLibTurtleOwlgred"
-              },
-              {
-                "item": "RDFLib rdf+xml",
-                "procedure": "saveOntologyRDFLibrdfxmlOwlgred"
-              },
-              {
-                "item": "RDFLib n-triples",
-                "procedure": "saveOntologyRDFLibntriplesOwlgred"
-              },
-              {
-                "item": "RDFLib n3",
-                "procedure": "saveOntologyRDFLibn3Owlgred"
-              },
-              {
-                "item": "RDFLib ld+json",
-                "procedure": "saveOntologyRDFLibldjsonOwlgred"
-              }
-            ]
+            "item": "Export diagram...",
+            "procedure": "openOWLGrEdExportDiagram"
           },
           {
             "item": "Layout ...",

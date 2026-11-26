@@ -1,63 +1,114 @@
 import { Interpreter } from '/imports/client/lib/interpreter'
 import { Utilities } from '/imports/platform/client/js/utilities/utils.js'
-import { Elements, ElementTypes, Diagrams } from '/imports/db/platform/collections'
+import { Elements, ElementTypes, Diagrams, Compartments } from '/imports/db/platform/collections'
 import { Dialog } from '/imports/platform/client/js/interpretator/Dialog'
 import * as class_expression_grammar_parser_OWLGrEd from '/imports/custom/owlgred/client/js/class_expression_grammar_parser_OWLGrEd.js'
 import * as data_range_grammar_parser_OWLGrEd from '/imports/custom/owlgred/client/js/data_range_grammar_parser_OWLGrEd.js'
 import * as export_grammar_parser_OWLGrEd from '/imports/custom/owlgred/client/js/export_grammar_parser_OWLGrEd.js'
 import { Create_OWLGrEd_Element } from './OWLGrEd_Element.js';
 import {generateN3Syntax} from '/imports/custom/owlgred/client/js/export_N3_OWLGrEd.js'
+import {generateFunctionalSyntax, functionalBuiltInPrefixes} from './export_FunctionalSyntax_OWLGrEd.js';
+
 
 let generateAxiom = true;
 let source = null;
 let count = 0;
 let namespaceTable = {}
 
+let pendingCollection = Promise.resolve();
+
+const defaultDiagramExportFormat = 'n3-turtle';
+const diagramExportFormatGroups = [
+  { name: 'OWL', backend: 'functional', formats: [
+    { id: 'functional', name: 'Functional Syntax', mime: 'text/owl-functional', extension: 'owl' }
+  ] },
+  { name: 'RDFLib', backend: 'rdflib', formats: [
+    { id: 'rdflib-turtle', name: 'Turtle', mime: 'text/turtle', extension: 'ttl' },
+    { id: 'rdflib-xml', name: 'RDF/XML', mime: 'application/rdf+xml', extension: 'owl' },
+    { id: 'rdflib-ntriples', name: 'N-Triples', mime: 'application/n-triples', extension: 'nt' },
+    { id: 'rdflib-n3', name: 'Notation3', mime: 'text/n3', extension: 'n3' },
+    { id: 'rdflib-jsonld', name: 'JSON-LD', mime: 'application/ld+json', extension: 'jsonld' }
+  ] },
+  { name: 'N3.js', backend: 'n3', formats: [
+    { id: 'n3-turtle', name: 'Turtle', mime: 'text/turtle', extension: 'ttl' },
+    { id: 'n3-trig', name: 'TriG', mime: 'application/trig', extension: 'trig' },
+    { id: 'n3-ntriples', name: 'N-Triples', mime: 'application/n-triples', extension: 'nt' },
+    { id: 'n3-nquads', name: 'N-Quads', mime: 'application/n-quads', extension: 'nq' },
+    { id: 'n3-n3', name: 'Notation3', mime: 'text/n3', extension: 'n3' }
+  ] }
+];
+const diagramExportFormats = new Map(diagramExportFormatGroups.flatMap(group =>
+  group.formats.map(format => [format.id, { ...format, backend: group.backend }])));
+const ontologyExtensions = new Set(['ofn', 'rdf', ...[...diagramExportFormats.values()].map(format => format.extension)]);
+
+function diagramExportFileStem(name) {
+  const safeName = (name || '').trim().replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').replace(/[. ]+$/, '');
+  const delimiter = safeName.lastIndexOf('.');
+  const stem = delimiter > 0 && ontologyExtensions.has(safeName.slice(delimiter + 1).toLowerCase())
+    ? safeName.slice(0, delimiter) : safeName;
+  return stem || 'ontology';
+}
+
+function collectExport(rdf12, functionalSyntax, diagramId) {
+  // The diagram collector shares state with the export grammar helpers.
+  const collection = pendingCollection.then(async () => {
+    const ontology = await saveOntologyInFormatOwlgred(rdf12, functionalSyntax, diagramId);
+    return {ontology, namespaces: namespaceTable};
+  });
+  pendingCollection = collection.then(() => undefined, () => undefined);
+  return collection;
+}
+
+async function exportDiagram(formatId, { rdf12 = false, fileName, diagramId = Session.get('activeDiagram') } = {}) {
+  const format = diagramExportFormats.get(formatId);
+  if (!format) throw new Error('Choose an export format.');
+  if (rdf12 && format.backend !== 'n3') throw new Error('RDF 1.2 qualifier encoding requires an N3.js format.');
+  const functionalSyntax = format.backend === 'functional';
+  const {ontology, namespaces} = await collectExport(rdf12, functionalSyntax, diagramId);
+  const filename = fileName == null ? undefined : `${diagramExportFileStem(fileName)}.${format.extension}`;
+  if (functionalSyntax) {
+    const name = (ontology.name || 'ontology').replace(/\.(?:owl|ofn)$/i, '');
+    downloadTextAsFile(generateFunctionalSyntax(ontology, namespaces), filename ?? (name || 'ontology') + '.owl',
+      'text/owl-functional;charset=utf-8');
+  } else if (format.backend === 'n3') {
+    generateN3Syntax(ontology, format.mime, namespaces, {rdf12, filename});
+  } else {
+    await generateRDFLibSyntax(ontology, format.mime, namespaces, filename);
+  }
+}
+
+// Support diagrams that still use the previous menu configuration.
+function legacyExport(formatId, rdf12 = false) {
+  return async () => {
+    try {
+      await exportDiagram(formatId, {rdf12});
+    } catch (error) {
+      console.error('OWLGrEd export failed', error);
+      alert(error.reason || error.message);
+    }
+  };
+}
+
 Interpreter.customMethods({
-
-  saveOntologyN3TurtleOwlgred: async function(){
-	  let ontology = await saveOntologyInFormatOwlgred();
-	  generateN3Syntax(ontology, "text/turtle", namespaceTable);
-
-  },
-  saveOntologyN3n3Owlgred: async function(){
-	  let ontology = await saveOntologyInFormatOwlgred();
-	  generateN3Syntax(ontology, "text/n3", namespaceTable);
-
-  },
-  saveOntologyN3ntriplesOwlgred: async function(){
-	  let ontology = await saveOntologyInFormatOwlgred();
-	  generateN3Syntax(ontology, "application/n-triples", namespaceTable);
-
-  },
-  saveOntologyN3trigOwlgred: async function(){
-	  let ontology = await saveOntologyInFormatOwlgred();
-	  generateN3Syntax(ontology, "application/trig", namespaceTable);
-  },
-
-  saveOntologyRDFLibTurtleOwlgred: async function(){
-	  let ontology = await saveOntologyInFormatOwlgred();
-	  generateRDFLibSyntax(ontology, "text/turtle");
-  },
-  saveOntologyRDFLibrdfxmlOwlgred: async function(){
-	  let ontology = await saveOntologyInFormatOwlgred();
-	  generateRDFLibSyntax(ontology, "application/rdf+xml");
-  },
-  saveOntologyRDFLibntriplesOwlgred: async function(){
-	  let ontology = await saveOntologyInFormatOwlgred();
-	  generateRDFLibSyntax(ontology, "application/n-triples");
-  },
-  saveOntologyRDFLibn3Owlgred: async function(){
-	  let ontology = await saveOntologyInFormatOwlgred();
-	  generateRDFLibSyntax(ontology, "text/n3");
-  },
-  saveOntologyRDFLibldjsonOwlgred: async function(){
-	  let ontology = await saveOntologyInFormatOwlgred();
-	  generateRDFLibSyntax(ontology, "application/ld+json");
-  },
+  saveOntologyN3TurtleOwlgred: legacyExport('n3-turtle'),
+  saveOntologyN3n3Owlgred: legacyExport('n3-n3'),
+  saveOntologyN3ntriplesOwlgred: legacyExport('n3-ntriples'),
+  saveOntologyN3trigOwlgred: legacyExport('n3-trig'),
+  saveOntologyN3nquadsOwlgred: legacyExport('n3-nquads'),
+  saveOntologyFunctionalSyntaxOwlgred: legacyExport('functional'),
+  saveOntologyRdf12TurtleOwlgred: legacyExport('n3-turtle', true),
+  saveOntologyRdf12N3Owlgred: legacyExport('n3-n3', true),
+  saveOntologyRdf12TriGOwlgred: legacyExport('n3-trig', true),
+  saveOntologyRdf12NTriplesOwlgred: legacyExport('n3-ntriples', true),
+  saveOntologyRdf12NQuadsOwlgred: legacyExport('n3-nquads', true),
+  saveOntologyRDFLibTurtleOwlgred: legacyExport('rdflib-turtle'),
+  saveOntologyRDFLibrdfxmlOwlgred: legacyExport('rdflib-xml'),
+  saveOntologyRDFLibntriplesOwlgred: legacyExport('rdflib-ntriples'),
+  saveOntologyRDFLibn3Owlgred: legacyExport('rdflib-n3'),
+  saveOntologyRDFLibldjsonOwlgred: legacyExport('rdflib-jsonld'),
 });
 
-async function saveOntologyInFormatOwlgred(){
+async function saveOntologyInFormatOwlgred(rdf12 = false, functionalSyntax = false, diagramId = Session.get("activeDiagram")){
 	generateAxiom = true;
 	namespaceTable = {};
 	let ontology = {
@@ -74,8 +125,8 @@ async function saveOntologyInFormatOwlgred(){
 	};
 
 
-	var diagramId = Session.get("activeDiagram");
-	let diagram = Diagrams.findOne({_id:Session.get("activeDiagram")});
+	const diagram = Diagrams.findOne({_id: diagramId});
+	if (!diagram) throw new Error("Open an ontology diagram before exporting.");
 	ontology.name = diagram.name;
 	var active_diagram_type_id = diagram["diagramTypeId"];
     //get prefix - namespace declarations
@@ -100,7 +151,14 @@ async function saveOntologyInFormatOwlgred(){
 		ontology.Ontology.iri = "http://owlgred.lumii.lv/web/2026#";
 		namespaceTable[":"]="http://owlgred.lumii.lv/web/2026#";
 	}
-	namespaceTable["ex"]="http://lumii.lv/2011/1.0/extended#";
+	if ((!rdf12 && !functionalSyntax) || !namespaceTable.ex) namespaceTable.ex="http://lumii.lv/2011/1.0/extended#";
+	if (functionalSyntax) {
+		namespaceTable = {...namespaceTable, ...functionalBuiltInPrefixes};
+	}
+	if (rdf12) {
+		namespaceTable.xsd ||= "http://www.w3.org/2001/XMLSchema#";
+		namespaceTable.rdf ||= "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+	}
 	let elem_type = ElementTypes.find({diagramTypeId:active_diagram_type_id})
 		.map(function(e) {
 		  return {name: e.name, id: e["_id"], exportAxioms : e["exportAxioms"]}
@@ -134,6 +192,9 @@ async function saveOntologyInFormatOwlgred(){
 		const exportMode = await elemOWLGrEd.getCompartmentValue("ExportMode");
 		
 		if(className) ontology.Classifier[className] = exportMode;
+        if (exportMode === "SKOS vocabulary" || exportMode === "Individual enumeration + SKOS") {
+            namespaceTable.skos = "http://www.w3.org/2004/02/skos/core#";
+        }
 	}
 	
 	for(let elemType = 0; elemType < elem_type.length; elemType++){
@@ -289,6 +350,7 @@ async function saveOntologyInFormatOwlgred(){
 					source = elems[elem];
 					generateAxiom = true;
 					let axiomString = await concatAxiom(parsedExportAxioms[axiom], "", {}, elemOWLGrEd);
+					if (functionalSyntax && axiomString?.type === "AnnotationAssertion") axiomString.optional = true;
 					ontologyObject.push(axiomString)
 				}
 				
@@ -307,13 +369,10 @@ async function saveOntologyInFormatOwlgred(){
 						ontologyObject.push(annotationObject);
 						const dataTypeDefinition = await elemOWLGrEd.getMultiCompartmentSubCompartmentValues("Values", [{title:"Name",name:"Name"}, {title:"Notation",name:"Notation"}]);
 
-						let literalList = [];
-						for(let axiom = 0; axiom < dataTypeDefinition.length; axiom++){
-							literalList.push({
-								"type": "stringNoLang",
-								"value": dataTypeDefinition[axiom]["Name"]
-							})
-						}
+						const literalList = dataTypeDefinition
+							.filter(row => typeof row.Name === 'string')
+							.map(row => ({type: 'stringNoLang', lexical: row.Name}));
+						if (!literalList.length) continue;
 						
 						annotationObject = {
 							"type": "DataTypeDefinition",
@@ -339,8 +398,7 @@ async function saveOntologyInFormatOwlgred(){
 						const className = await elemOWLGrEd.getCompartmentValue("Name");
 						ontologyObject = createExportStructureElement(ontology, "Class", className);
 						
-						// const different = await elemOWLGrEd.getCompartmentValue("DifferentIndividuals");
-						const different = true;
+						const different = await elemOWLGrEd.getCompartmentValue("DifferentIndividuals");
 						
 						let annotationObject = {
 							"type": "Declaration",
@@ -353,6 +411,7 @@ async function saveOntologyInFormatOwlgred(){
 						const dataTypeDefinition = await elemOWLGrEd.getMultiCompartmentSubCompartmentValues("Values", [{title:"Name",name:"Name"}, {title:"Notation",name:"Notation"}]);
 						let individList = [];
 						let differentIndividList = [];
+						let hasNotation = false;
 						for(let axiom = 0; axiom < dataTypeDefinition.length; axiom++){
 							const individName = dataTypeDefinition[axiom]["Name"];
 							let ontologyObjectI = createExportStructureElement(ontology, "NamedIndividual", individName);
@@ -374,20 +433,23 @@ async function saveOntologyInFormatOwlgred(){
 							individList.push({
 												"individualType": "IRI",
 												"individual": {
-													"IRItype": "simpleIRI",
-													"value": individName
+													"IRItype": "fullIRI",
+													"value": await getFullName(individName)
 												}})
-							annotationObject = {
-								"type": "AnnotationAssertion",
-								"axiom": [
-									{"axiomSymbol": "http://lumii.lv/2011/1.0/extended#notation"},
-									{"IRI": await getFullName(individName)},
-									{"value": dataTypeDefinition[axiom]["Notation"]}]
+							const notation = dataTypeDefinition[axiom]["Notation"];
+							if (notation != null && notation !== "") {
+								hasNotation = true;
+								ontologyObjectI.push({
+									"type": "AnnotationAssertion",
+									"axiom": [
+										{"axiomSymbol": "http://lumii.lv/2011/1.0/extended#notation"},
+										{"IRI": await getFullName(individName)},
+										{"value": notation}]
+								});
 							}
-							ontologyObjectI.push(annotationObject);
 							
 							differentIndividList.push({"IRI": await getFullName(individName)})
-							if((different === true || different === "true") && axiom === dataTypeDefinition.length-1){
+							if(different !== false && different !== "false" && differentIndividList.length > 1 && axiom === dataTypeDefinition.length-1){
 							  let annotationObject = {
 								"type": "DifferentIndividuals",
 								"axiom": differentIndividList
@@ -396,9 +458,8 @@ async function saveOntologyInFormatOwlgred(){
 							}
 							
 						}
-						// const oneOf = await elemOWLGrEd.getCompartmentValue("ClosedClassifier");
-						const oneOf = true;
-						if(oneOf === true || oneOf === "true"){
+						const oneOf = await elemOWLGrEd.getCompartmentValue("ClosedClassifier");
+						if(oneOf !== false && oneOf !== "false" && individList.length){
 						  let annotationObject = {
 							"type": "EquivalentClasses",
 							"axiom": [
@@ -420,21 +481,21 @@ async function saveOntologyInFormatOwlgred(){
 							ontologyObject.push(annotationObject);
 						}
 
-						let ontologyObjectAP = createExportStructureElement(ontology, "AnnotationProperty", "ex:notation");
-						annotationObject = {
-							"type": "Declaration",
-							"axiom": {
-								"type": "AnnotationProperty",
-								"axiom": {"IRI": "http://lumii.lv/2011/1.0/extended#notation"}}
+						if (hasNotation) {
+							const ontologyObjectAP = createExportStructureElement(ontology, "AnnotationProperty", "ex:notation");
+							ontologyObjectAP.push({
+								"type": "Declaration",
+								"axiom": {
+									"type": "AnnotationProperty",
+									"axiom": {"IRI": "http://lumii.lv/2011/1.0/extended#notation"}}
+							});
 						}
-						ontologyObjectAP.push(annotationObject);						
 					} else if(exportMode === "Individual enumeration + SKOS"){
 						namespaceTable["skos"] = "http://www.w3.org/2004/02/skos/core#";
 						const className = await elemOWLGrEd.getCompartmentValue("Name");
 						ontologyObject = createExportStructureElement(ontology, "Class", className);
 						
-						const different = true;
-						// const different = await elemOWLGrEd.getCompartmentValue("DifferentIndividuals");
+						const different = await elemOWLGrEd.getCompartmentValue("DifferentIndividuals");
 						
 						let annotationObject = {
 							"type": "Declaration",
@@ -518,7 +579,7 @@ async function saveOntologyInFormatOwlgred(){
 													"value": await getFullName(individName)
 												}})
 							differentIndividList.push({"IRI": await getFullName(individName)})
-							if((different === true || different === "true") && axiom === dataTypeDefinition.length-1){
+							if(different !== false && different !== "false" && differentIndividList.length > 1 && axiom === dataTypeDefinition.length-1){
 							  let annotationObject = {
 								"type": "DifferentIndividuals",
 								"axiom": differentIndividList
@@ -545,6 +606,8 @@ async function saveOntologyInFormatOwlgred(){
 							}
 							ontologyObjectI.push(annotationObject);
 							
+							/* Pending a decision on skos:notation.
+							
 							annotationObject = {
 								"type": "AnnotationAssertion",
 								"axiom": [
@@ -553,10 +616,11 @@ async function saveOntologyInFormatOwlgred(){
 									{"value": dataTypeDefinition[axiom]["Notation"]}]
 							}
 							ontologyObjectI.push(annotationObject);
+							
+							*/
 						}
-						// const oneOf = await elemOWLGrEd.getCompartmentValue("ClosedClassifier");
-						const oneOf = true;
-						if(oneOf === true || oneOf === "true"){
+						const oneOf = await elemOWLGrEd.getCompartmentValue("ClosedClassifier");
+						if(oneOf !== false && oneOf !== "false" && individList.length){
 						  let annotationObject = {
 							"type": "EquivalentClasses",
 							"axiom": [
@@ -578,6 +642,8 @@ async function saveOntologyInFormatOwlgred(){
 							ontologyObject.push(annotationObject);
 						}
 						
+						/* Pending a decision on skos:notation.
+						
 						let ontologyObjectAP = createExportStructureElement(ontology, "AnnotationProperty", "skos:notation");
 						annotationObject = {
 							"type": "Declaration",
@@ -586,6 +652,8 @@ async function saveOntologyInFormatOwlgred(){
 								"axiom": {"IRI": "http://www.w3.org/2004/02/skos/core#notation"}}
 						}
 						ontologyObjectAP.push(annotationObject);
+						
+						*/
 					} else if(exportMode === "SKOS vocabulary"){
 						namespaceTable["skos"] = "http://www.w3.org/2004/02/skos/core#";
 						let ontologyObject = createExportStructureElement(ontology, "Class", "skos:ConceptScheme");
@@ -633,6 +701,9 @@ async function saveOntologyInFormatOwlgred(){
 						ontologyObjectP.push(annotationObject);
 						
 						
+						/* Pending a decision on skos:notation.
+						
+						
 						let ontologyObjectAP = createExportStructureElement(ontology, "AnnotationProperty", "skos:notation");
 						annotationObject = {
 							"type": "Declaration",
@@ -641,6 +712,9 @@ async function saveOntologyInFormatOwlgred(){
 								"axiom": {"IRI": "http://www.w3.org/2004/02/skos/core#notation"}}
 						}
 						ontologyObjectAP.push(annotationObject);
+						
+						
+						*/
 						
 						const dataTypeDefinition = await elemOWLGrEd.getMultiCompartmentSubCompartmentValues("Values", [{title:"Name",name:"Name"}, {title:"Notation",name:"Notation"}]);
 						
@@ -673,6 +747,8 @@ async function saveOntologyInFormatOwlgred(){
 							}
 							ontologyObjectV.push(annotationObject);
 							
+							/* Pending a decision on skos:notation.
+							
 							annotationObject = {
 								"type": "AnnotationAssertion",
 								"axiom": [
@@ -681,6 +757,8 @@ async function saveOntologyInFormatOwlgred(){
 									{"value": dataTypeDefinition[axiom]["Notation"]}]
 							}
 							ontologyObjectV.push(annotationObject);
+							
+							*/
 						}
 					}
 				} else if(elem_type[elemType]["name"] === "Class"){
@@ -696,7 +774,7 @@ async function saveOntologyInFormatOwlgred(){
 					let isAnonymousClass = false;
 					let counter = 0;
 
-					if (className && /^[a-zA-Z0-9\-_:]+$/.test(className)) {
+					if (isNamedClassReference(className)) {
 						equivalentObject.axiom.push({IRI: await getFullName(className)});
 					} else if(className){
 						isAnonymousClass = true;
@@ -708,7 +786,7 @@ async function saveOntologyInFormatOwlgred(){
 					if(!isAnonymousClass || equivalentClasses.length > 1){
 						for(let axiom = counter; axiom < equivalentClasses.length; axiom++){
 							let name = equivalentClasses[axiom].EquivalentClass;
-							if (name && /^[a-zA-Z0-9\-_:]+$/.test(name)) {
+							if (isNamedClassReference(name)) {
 								eqClasses.push({IRI: await getFullName(name)});
 							} else if(name){
 								let parsed_exp_data = class_expression_grammar_parser_OWLGrEd.parse(name, {});
@@ -727,7 +805,7 @@ async function saveOntologyInFormatOwlgred(){
 							let keysObject = {};
 							keysObject.type = "HasKey";
 							keysObject.axiom = [];
-							if (className && /^[a-zA-Z0-9\-_:]+$/.test(className)) {
+							if (isNamedClassReference(className)) {
 								keysObject.axiom.push({IRI:  await getFullName(className)});
 							} else if(className){
 								let parsed_exp_data = class_expression_grammar_parser_OWLGrEd.parse(className, {});
@@ -753,7 +831,7 @@ async function saveOntologyInFormatOwlgred(){
 						annotationObject.axiom = [];
 						const annotationType = await getAnnotationPropertyName(annotations[axiom]["AnnotationType"]);
 						annotationObject.axiom.push({axiomSymbol: annotationType})
-						if (className && /^[a-zA-Z0-9\-_:]+$/.test(className)) {
+						if (isNamedClassReference(className)) {
 							annotationObject.axiom.push({IRI: await getFullName(className)})
 						} else if(className){
 							let parsed_exp_data = class_expression_grammar_parser_OWLGrEd.parse(className, {});
@@ -781,13 +859,14 @@ async function saveOntologyInFormatOwlgred(){
 					for(let axiom = 0; axiom < attributes.length; axiom++){
 
 						const attribute = attributes[axiom];
-						const attribuyeType = attribute.Type;
+						if (!attribute.Name) continue;
+						const attributeType = attribute.Type;
 						let propertyType = "Data";
-						if(typeof ontology.Class[attribuyeType] !== "undefined" || 
-						(typeof ontology.Classifier[attribuyeType] !== "undefined" && ontology.Classifier[attribuyeType] !== "Datatype enumeration (DataOneOf)")) propertyType = "Object";
+						if(typeof ontology.Class[attributeType] !== "undefined" ||
+						(typeof ontology.Classifier[attributeType] !== "undefined" && ontology.Classifier[attributeType] !== "Datatype enumeration (DataOneOf)")) propertyType = "Object";
 						
 						const attrName = await getFullName(attribute.Name);
-						ontology.DataProperty.push(attrName);
+						if (propertyType === "Data") ontology.DataProperty.push(attrName);
 						//Name
 						let attributeObject = {};
 						attributeObject.type = "Declaration";
@@ -799,7 +878,7 @@ async function saveOntologyInFormatOwlgred(){
 						attributeObject.type = propertyType+"PropertyDomain";
 						attributeObject.axiom = [];
 						attributeObject.axiom.push({IRI: attrName});
-						if (className && /^[a-zA-Z0-9\-_:]+$/.test(className)) {
+						if (isNamedClassReference(className)) {
 							attributeObject.axiom.push({IRI: await getFullName(className)})
 						} else if(className){
 							let parsed_exp_data = class_expression_grammar_parser_OWLGrEd.parse(className, {});
@@ -807,60 +886,51 @@ async function saveOntologyInFormatOwlgred(){
 						}
 						ontologyObject.push(attributeObject);
 
-						//Range type
-						if(attribute.Type){
-							attributeObject = {};
-							attributeObject.type = propertyType+"PropertyRange";
-							attributeObject.axiom = [];
-							attributeObject.axiom.push({IRI: attrName});
-							if(typeof ontology.Classifier[attribuyeType] !== "undefined" && ontology.Classifier[attribuyeType] === "SKOS vocabulary"){
-								attributeObject.axiom.push({IRI: "http://www.w3.org/2004/02/skos/core#Concept"});
-								let parsed_exp_data = class_expression_grammar_parser_OWLGrEd.parse(attribute.Name+" only (skos:Concept and skos:inScheme value "+attribute.Type+")", {});				
-								let subClassObject = {
-									"type": "SubClassOf",
-									"axiom": [
-										{
-											"IRI": await getFullName(className)
-										},
-										[
-											{"Expression": parsed_exp_data}
-										]
-									]
-								}
-								// ontologyObject.push(subClassObject);
-								
-							}else attributeObject.axiom.push({IRI: await getTypeExpression(attribute.Type, ontology)});
-							ontologyObject.push(attributeObject);
-						}
+                        const domain = attributeObject.axiom[1];
+                        const classifierMode = ontology.Classifier[attribute.Type];
+                        const range = classifierMode === "SKOS vocabulary"
+                            ? "http://www.w3.org/2004/02/skos/core#Concept"
+                            : (attribute.Type && (classifierMode || (functionalSyntax && propertyType === "Object")))
+                                ? await getFullName(attribute.Type) : await getTypeExpression(attribute.Type, ontology);
+                        if (range) {
+                            ontologyObject.push({type: propertyType + "PropertyRange", axiom: [{IRI: attrName}, {IRI: range}]});
+                        }
+                        if (classifierMode === "SKOS vocabulary" && domain) {
+                            const scheme = await getFullName(attribute.Type);
+                            const expression = class_expression_grammar_parser_OWLGrEd.parse(
+                                `<${attrName}> only (skos:Concept and skos:inScheme value <${scheme}>)`, {}
+                            );
+                            ontologyObject.push({type: "SubClassOf", axiom: [domain, [{Expression: expression}]]});
+                        }
 						// Multiplicity
 						if(attribute.Multiplicity){
 							let multiplicity = getMultiplicity(attribute.Multiplicity);
 							attributeObject = {};
 							attributeObject.type = "SubClassOf";
 							attributeObject.axiom = [];
-							if (className && /^[a-zA-Z0-9\-_:]+$/.test(className)) {
+							if (isNamedClassReference(className)) {
 								attributeObject.axiom.push({IRI: await getFullName(className)})
 							} else if(className){
 								let parsed_exp_data = class_expression_grammar_parser_OWLGrEd.parse(className, {});
 								attributeObject.axiom.push({"Expression": parsed_exp_data});
 							}
 
-							if(multiplicity.type === "max") attributeObject.axiom.push({type: propertyType+"MaxCardinality", axiom: [{Number : multiplicity.value}, {IRI: attrName}, {IRI: await getTypeExpression(attribute.Type, ontology)}]});
-							if(multiplicity.type === "min") attributeObject.axiom.push({type: propertyType+"MinCardinality", axiom: [{Number : multiplicity.value}, {IRI: attrName}, {IRI: await getTypeExpression(attribute.Type, ontology)}]});
-							if(multiplicity.type === "exact") attributeObject.axiom.push({type: propertyType+"ExactCardinality", axiom: [{Number : multiplicity.value}, {IRI: attrName}, {IRI: await getTypeExpression(attribute.Type, ontology)}]});
+							if(multiplicity.type === "max") attributeObject.axiom.push({type: propertyType+"MaxCardinality", axiom: [{Number : multiplicity.value}, {IRI: attrName}, {IRI: range}]});
+							if(multiplicity.type === "min") attributeObject.axiom.push({type: propertyType+"MinCardinality", axiom: [{Number : multiplicity.value}, {IRI: attrName}, {IRI: range}]});
+							if(multiplicity.type === "exact") attributeObject.axiom.push({type: propertyType+"ExactCardinality", axiom: [{Number : multiplicity.value}, {IRI: attrName}, {IRI: range}]});
 							if(multiplicity.type === "range") {
-								attributeObject.axiom.push({type: propertyType+"MaxCardinality", axiom: [{Number : multiplicity.max}, {IRI: attrName}, {IRI: await getTypeExpression(attribute.Type, ontology)}]});
+								attributeObject.axiom.push({type: propertyType+"MaxCardinality", axiom: [{Number : multiplicity.max}, {IRI: attrName}, {IRI: range}]});
 								ontologyObject.push(attributeObject);
 								attributeObject = {};
 								attributeObject.type = "SubClassOf";
 								attributeObject.axiom = [];
-								if (className && /^[a-zA-Z0-9\-_:]+$/.test(className)) {
+								if (isNamedClassReference(className)) {
 									attributeObject.axiom.push({IRI: await getFullName(className)})
 								} else if(className){
 									let parsed_exp_data = class_expression_grammar_parser_OWLGrEd.parse(className, {});
 									attributeObject.axiom.push({"Expression": parsed_exp_data});
 								}
-								attributeObject.axiom.push({type: propertyType+"MinCardinality", axiom: [{Number : multiplicity.min}, {IRI: attrName}, {IRI: await getTypeExpression(attribute.Type, ontology)}]});
+								attributeObject.axiom.push({type: propertyType+"MinCardinality", axiom: [{Number : multiplicity.min}, {IRI: attrName}, {IRI: range}]});
 							}
 							ontologyObject.push(attributeObject);
 						}
@@ -926,7 +996,7 @@ async function saveOntologyInFormatOwlgred(){
 								attributeObject.axiom.push({axiomSymbol: annotationType})
 
 								attributeObject.axiom.push({IRI: attrName})
-								attributeObject.axiom.push({value: '"'+ properties[prop]["value"]+ '"'})
+								attributeObject.axiom.push({value: functionalSyntax ? properties[prop]["value"] : '"'+ properties[prop]["value"]+ '"'})
 								attributeObject.axiom.push({language: properties[prop]["language"]})
 								ontologyObject.push(attributeObject);
 							}
@@ -993,7 +1063,7 @@ async function saveOntologyInFormatOwlgred(){
 					let domain = await getDomainOrRange(clazz);
 					let domainObject;
 						
-					if (domain && /^[a-zA-Z0-9\-_:]+$/.test(domain)) {
+					if (isNamedClassReference(domain)) {
 						let domainOrRange = await getFullName(domain);
 						domainObject = {"IRI": domainOrRange}
 					} else if(domain){
@@ -1006,7 +1076,7 @@ async function saveOntologyInFormatOwlgred(){
 					let range = await getDomainOrRange(clazz);
 					let rangeObject;
 						
-					if (range && /^[a-zA-Z0-9\-_:]+$/.test(range)) {
+					if (isNamedClassReference(range)) {
 						let domainOrRange = await getFullName(range);
 						rangeObject = {"IRI": domainOrRange}
 					} else if(range){
@@ -1063,14 +1133,15 @@ async function saveOntologyInFormatOwlgred(){
 					{title:"Language",name:"Language"}]);
 
 					for(let axiom = 0; axiom < annotations.length; axiom++){
+						const annotationType = await getAnnotationPropertyName(annotations[axiom].AnnotationType);
+						if (!annotationType) continue;
 						let annotationObject = {};
 						annotationObject.type = "AnnotationAssertion";
 						annotationObject.axiom = [];
-						const annotationType = await getAnnotationPropertyName(annotations[axiom]["AnnotationType"]);
 						annotationObject.axiom.push({axiomSymbol: annotationType})
 
 						annotationObject.axiom.push({IRI: await getFullName(className)})
-						annotationObject.axiom.push({value: annotations[axiom]["Value"]})
+						annotationObject.axiom.push({value: annotations[axiom].Value ?? ""})
 						annotationObject.axiom.push({language: annotations[axiom]["Language"]})
 						ontologyObject.push(annotationObject);
 					}
@@ -1178,7 +1249,9 @@ async function saveOntologyInFormatOwlgred(){
 						annotationObject.axiom.push({IRI: PropertyName})
 						annotationObject.axiom.push({IRI: await getFullName(className)})
 						annotationObject.axiom.push({value: DataPropertyAssertion[axiom]["Value"]})
-						annotationObject.axiom.push({type: await getTypeExpression(DataPropertyAssertion[axiom]["Type"], ontology)})
+						annotationObject.axiom.push(functionalSyntax ?
+							await qualifierValueFields(DataPropertyAssertion[axiom]["Type"], DataPropertyAssertion[axiom]["Value"], ontology, false) :
+							{type: await getTypeExpression(DataPropertyAssertion[axiom]["Type"], ontology)})
 						ontologyObject.push(annotationObject);
 					}
 
@@ -1191,7 +1264,9 @@ async function saveOntologyInFormatOwlgred(){
 						annotationObject.axiom.push({IRI: PropertyName})
 						annotationObject.axiom.push({IRI: await getFullName(className)})
 						annotationObject.axiom.push({value: NegativeDataPropertyAssertion[axiom]["Value"]})
-						annotationObject.axiom.push({type: await getTypeExpression(NegativeDataPropertyAssertion[axiom]["Type"], ontology)})
+						annotationObject.axiom.push(functionalSyntax ?
+							await qualifierValueFields(NegativeDataPropertyAssertion[axiom]["Type"], NegativeDataPropertyAssertion[axiom]["Value"], ontology, false) :
+							{type: await getTypeExpression(NegativeDataPropertyAssertion[axiom]["Type"], ontology)})
 						ontologyObject.push(annotationObject);
 					}
 
@@ -1245,13 +1320,13 @@ async function saveOntologyInFormatOwlgred(){
 								let value = qualifiers[axiom]["Value"];
 								let type = qualifiers[axiom]["Type"];
 								
-								if(property && value){
+								if(property && value != null && (rdf12 || functionalSyntax || value !== "")){
 									qualifierProperties.push(
 									  {
 										"type": "Annotation",
 										"axiomSymbol": await getFullName(property),
 										"value": value, 
-										"type": await getTypeExpression(type, ontology)
+										...await qualifierValueFields(type, value, ontology, rdf12 || functionalSyntax)
 									  }	
 									)
 
@@ -1272,7 +1347,7 @@ async function saveOntologyInFormatOwlgred(){
 						let Type = await elemOWLGrEd.getCompartmentValue("Type");
 						let IsNegativeAssertion = await elemOWLGrEd.getCompartmentValue("isNegative");
 
-						if(Property && Value){
+						if(Property && Value != null){
 							ontologyObject = createExportStructureElement(ontology, "NamedIndividual", objectName);
 							let annotationObject = {};
 							if(IsNegativeAssertion === "true")annotationObject.type = "NegativeDataPropertyAssertion";
@@ -1281,7 +1356,7 @@ async function saveOntologyInFormatOwlgred(){
 							annotationObject.axiom.push({IRI: await getFullName(Property)})
 							annotationObject.axiom.push({IRI: domain})
 							annotationObject.axiom.push({value: Value})
-							annotationObject.axiom.push({type: await getTypeExpression(Type, ontology)})
+							annotationObject.axiom.push(await qualifierValueFields(Type, Value, ontology, rdf12))
 							ontologyObject.push(annotationObject); 
 							
 							
@@ -1294,13 +1369,13 @@ async function saveOntologyInFormatOwlgred(){
 								let value = qualifiers[axiom]["Value"];
 								let type = qualifiers[axiom]["Type"];
 								
-								if(property && value){
+								if(property && value != null && (rdf12 || functionalSyntax || value !== "")){
 									qualifierProperties.push(
 									  {
 										"type": "Annotation",
 										"axiomSymbol": await getFullName(property),
 										"value": value, 
-										"type": await getTypeExpression(type, ontology)
+										...await qualifierValueFields(type, value, ontology, rdf12 || functionalSyntax)
 									  }	
 									)
 
@@ -1379,7 +1454,7 @@ async function saveOntologyInFormatOwlgred(){
 						let attributeObject = {};
 						attributeObject.type = "SubClassOf";
 						attributeObject.axiom = [];
-						if (className && /^[a-zA-Z0-9\-_:]+$/.test(className)) {
+						if (isNamedClassReference(className)) {
 							attributeObject.axiom.push({IRI: await getFullName(className)})
 						} else if(className){
 							let parsed_exp_data = class_expression_grammar_parser_OWLGrEd.parse(className, {});
@@ -1395,7 +1470,7 @@ async function saveOntologyInFormatOwlgred(){
 							attributeObject = {};
 							attributeObject.type = "SubClassOf";
 							attributeObject.axiom = [];
-							if (className && /^[a-zA-Z0-9\-_:]+$/.test(className)) {
+							if (isNamedClassReference(className)) {
 								attributeObject.axiom.push({IRI: await getFullName(className)})
 							} else if(className){
 								let parsed_exp_data = class_expression_grammar_parser_OWLGrEd.parse(className, {});
@@ -1470,13 +1545,29 @@ async function saveOntologyInFormatOwlgred(){
 							  {
 								"type": "Annotation",
 								"axiomSymbol": "http://www.w3.org/2000/01/rdf-schema#range",
-								"axiom": {IRI: await getTypeExpression(type, ontology)}
+								"axiom": {IRI: await qualifierTypeIri(type, ontology)}
 							  }	
 							)
 
 						}
 						if(multiplicity){
 							multiplicity = getMultiplicity(multiplicity);
+							if (rdf12 || functionalSyntax) {
+								const terms = {
+									max: [["maxCardinality", multiplicity.value]],
+									min: [["minCardinality", multiplicity.value]],
+									exact: [["cardinality", multiplicity.value]],
+									range: [["minCardinality", multiplicity.min], ["maxCardinality", multiplicity.max]]
+								}[multiplicity.type] || [];
+								for (const [predicate, value] of terms) {
+									qualifierProperties.push({
+										type: "Annotation", axiomSymbol: "http://www.w3.org/2002/07/owl#" + predicate,
+										axiom: {Number: value}
+									});
+								}
+								ontologyObject.push(annotationObject);
+								continue;
+							}
 							let axiomSymbol;
 							let multiplicityValue = multiplicity.value;
 							if(multiplicity.type === "max") {
@@ -1529,7 +1620,7 @@ async function saveOntologyInFormatOwlgred(){
 					let Multiplicity  = await elemOWLGrEd.getCompartmentValue("Multiplicity");
 
 					// Multiplicity
-					if(Multiplicity && Multiplicity !== "*"){
+					if(propertyName && Multiplicity && Multiplicity !== "*"){
 						let path = ["start"];
 						if( elem_type[elemType]["name"] === "ObjectProperty") path = ["end", "start"];
 						let clazz = await getElementsFromPath(path, elemOWLGrEd);
@@ -1539,7 +1630,7 @@ async function saveOntologyInFormatOwlgred(){
 							let domain = await getDomainOrRange(clazz);
 							
 							
-							if (domain && /^[a-zA-Z0-9\-_:]+$/.test(domain)) {
+							if (isNamedClassReference(domain)) {
 								let domainOrRange = await getFullName(domain);
 								domainObject = {"IRI": domainOrRange}
 							} else if(domain){
@@ -1555,7 +1646,7 @@ async function saveOntologyInFormatOwlgred(){
 						if(clazz){	
 							let range = await getDomainOrRange(clazz);
 							
-							if (range && /^[a-zA-Z0-9\-_:]+$/.test(range)) {
+							if (isNamedClassReference(range)) {
 								let domainOrRange = await getFullName(range);
 								rangeObject = {"IRI": domainOrRange}
 							} else if(range){
@@ -1565,7 +1656,7 @@ async function saveOntologyInFormatOwlgred(){
 						}
 						if(rangeObject && domainObject){
 							let multiplicity = getMultiplicity(Multiplicity);
-							attributeObject = {};
+							let attributeObject = {};
 							attributeObject.type = "SubClassOf";
 							attributeObject.axiom = [];
 							attributeObject.axiom.push(domainObject);
@@ -1609,14 +1700,14 @@ async function saveOntologyInFormatOwlgred(){
 
 					Multiplicity  = await elemOWLGrEd.getCompartmentValue("MultiplicityInv");
 					// MultiplicityInv
-					if(Multiplicity){
+					if(propertyName && Multiplicity && Multiplicity !== "*"){
 
-						let clazz = await getElementsFromPath(["start"], elemOWLGrEd);
+						let clazz = await getElementsFromPath(["end"], elemOWLGrEd);
 						// const domain = await getFullName(await getDomainOrRange(clazz));
 						let domain = await getDomainOrRange(clazz);
 						let domainObject;
 						
-						if (domain && /^[a-zA-Z0-9\-_:]+$/.test(domain)) {
+						if (isNamedClassReference(domain)) {
 							let domainOrRange = await getFullName(domain);
 							domainObject = {"IRI": domainOrRange}
 						} else if(domain){
@@ -1624,12 +1715,12 @@ async function saveOntologyInFormatOwlgred(){
 							domainObject = {"Expression": parsed_exp_data}
 						} 
 						
-						clazz = await getElementsFromPath(["end"], elemOWLGrEd);
+						clazz = await getElementsFromPath(["start"], elemOWLGrEd);
 						// const range = await getFullName(await getDomainOrRange(clazz));
 						let range = await getDomainOrRange(clazz);
 						let rangeObject;
 						
-						if (range && /^[a-zA-Z0-9\-_:]+$/.test(range)) {
+						if (isNamedClassReference(range)) {
 							let domainOrRange = await getFullName(range);
 							rangeObject = {"IRI": domainOrRange}
 						} else if(range){
@@ -1638,7 +1729,7 @@ async function saveOntologyInFormatOwlgred(){
 						} 
 						
 						let multiplicity = getMultiplicity(Multiplicity);
-						attributeObject = {};
+						let attributeObject = {};
 						attributeObject.type = "SubClassOf";
 						attributeObject.axiom = [];
 						attributeObject.axiom.push(domainObject);
@@ -1737,13 +1828,29 @@ async function saveOntologyInFormatOwlgred(){
 							  {
 								"type": "Annotation",
 								"axiomSymbol": "http://www.w3.org/2000/01/rdf-schema#range",
-								"axiom": {IRI: await getTypeExpression(type, ontology)}
+								"axiom": {IRI: await qualifierTypeIri(type, ontology)}
 							  }	
 							)
 
 						}
 						if(multiplicity){
 							multiplicity = getMultiplicity(multiplicity);
+							if (rdf12 || functionalSyntax) {
+								const terms = {
+									max: [["maxCardinality", multiplicity.value]],
+									min: [["minCardinality", multiplicity.value]],
+									exact: [["cardinality", multiplicity.value]],
+									range: [["minCardinality", multiplicity.min], ["maxCardinality", multiplicity.max]]
+								}[multiplicity.type] || [];
+								for (const [predicate, value] of terms) {
+									qualifierProperties.push({
+										type: "Annotation", axiomSymbol: "http://www.w3.org/2002/07/owl#" + predicate,
+										axiom: {Number: value}
+									});
+								}
+								ontologyObject.push(annotationObject);
+								continue;
+							}
 							let axiomSymbol;
 							let multiplicityValue = multiplicity.value;
 							if(multiplicity.type === "max") {
@@ -1836,7 +1943,7 @@ async function saveOntologyInFormatOwlgred(){
 							ontologyObject = createExportStructureElement(ontology, "Class", subClassName);
 							let subClassObject = {type: "SubClassOf", axiom : []}
 							// subClassObject.axiom.push({IRI:  await getFullName(subClassName)})
-							if (subClassName && /^[a-zA-Z0-9\-_:]+$/.test(subClassName)) {
+							if (isNamedClassReference(subClassName)) {
 								subClassObject.axiom.push({IRI: await getFullName(subClassName)});
 							} else if(subClassName){
 								let parsed_exp_data = class_expression_grammar_parser_OWLGrEd.parse(subClassName, {});
@@ -1844,7 +1951,7 @@ async function saveOntologyInFormatOwlgred(){
 							}
 							// subClassObject.axiom.push({IRI:  await getFullName(className)})
 							
-							if (className && /^[a-zA-Z0-9\-_:]+$/.test(className)) {
+							if (isNamedClassReference(className)) {
 								subClassObject.axiom.push({IRI: await getFullName(className)});
 							} else if(className){
 								let parsed_exp_data = class_expression_grammar_parser_OWLGrEd.parse(className, {});
@@ -1874,7 +1981,7 @@ async function saveOntologyInFormatOwlgred(){
 								if(equivalentClasses.length> 0) disName = equivalentClasses[0].EquivalentClass;
 						    }
 
-							if (disName && /^[a-zA-Z0-9\-_:]+$/.test(disName)) {
+							if (isNamedClassReference(disName)) {
 								disjointObject.axiom.push({IRI: await getFullName(disName)});
 							} else if(disName){
 								let parsed_exp_data = class_expression_grammar_parser_OWLGrEd.parse(disName, {});
@@ -1955,7 +2062,7 @@ async function saveOntologyInFormatOwlgred(){
 								annotationObject.axiom = [];
 								annotationObject.axiom.push({axiomSymbol: annotationType})
 
-								if (className && /^[a-zA-Z0-9\-_:]+$/.test(className)) {
+								if (isNamedClassReference(className)) {
 									annotationObject.axiom.push({IRI: await getFullName(className)});
 								} else if(className){
 									let parsed_exp_data = class_expression_grammar_parser_OWLGrEd.parse(className, {});
@@ -2022,23 +2129,14 @@ function mimeForFormat(format) {
   return mimeMap[format] || 'application/octet-stream';
 }
 
-function generateRDFLibSyntax(onto,format){
-
-	const cleanObject = JSON.parse(JSON.stringify(onto));
-	// Utilities.callMeteorMethod("parseExpressionForCompletions", "");
-	Meteor.call('generateOwlRDFLib', onto, namespaceTable, format, (err, result) => {
-	  if (err) {
-		  console.error('Error generating:', err);
-		  return;
-		}
-
-		// console.log('Output:\n', result);
-
-		// Trigger browser download
-		const filename = guessFilename(onto, format);
-		const mime = mimeForFormat(format);
-		downloadTextAsFile(result, filename, mime);
-	});
+async function generateRDFLibSyntax(ontology, format, namespaces, filename) {
+  const text = await new Promise((resolve, reject) => {
+    Meteor.call('generateOwlRDFLib', ontology, namespaces, format, (error, result) => {
+      if (error) reject(error);
+      else resolve(result);
+    });
+  });
+  downloadTextAsFile(text, filename ?? guessFilename(ontology, format), mimeForFormat(format));
 }
 
 function createExportStructureElement(object, topLeveName, name) {
@@ -2382,8 +2480,7 @@ async function createFunctionAxiom(value, ontologyObject, elemOWLGrEd, compartme
                 let clazz2 = await getElementsFromPath(value.path, elemOWLGrEd);
                 let clazz = await getElementsFromPath2(value.path, elemOWLGrEd);
 
-				let diagram = Diagrams.findOne({_id:Session.get("activeDiagram")});
-				let active_diagram_type_id = diagram["diagramTypeId"];
+				const active_diagram_type_id = ElementTypes.findOne({_id: elemOWLGrEd.obj.elementTypeId}).diagramTypeId;
 				const elemTypeClass = ElementTypes.findOne({name:"Class", diagramTypeId:active_diagram_type_id});
 				
 				clazz = clazz.filter(item =>
@@ -2396,7 +2493,7 @@ async function createFunctionAxiom(value, ontologyObject, elemOWLGrEd, compartme
 
 						let domainOrRangeName = await getDomainOrRange(clazz);
 						
-						if (domainOrRangeName && /^[a-zA-Z0-9\-_:]+$/.test(domainOrRangeName)) {
+						if (isNamedClassReference(domainOrRangeName)) {
 							let domainOrRange = await getFullName(domainOrRangeName);
 							ontologyObject = {"IRI": domainOrRange}
 						} else if(domainOrRangeName){
@@ -2435,7 +2532,7 @@ async function createFunctionAxiom(value, ontologyObject, elemOWLGrEd, compartme
 		} else if (value.functionType === "getExpression") {
 			let [name, namespace] = await getNameAndNamespace(value, null, compartment, currentComp);
 
-			if (name && /^[a-zA-Z0-9\-_:]+$/.test(name)) {
+			if (name && isNamedClassReference(namespace ? `${namespace}:${name}` : name)) {
 				ontologyObject = {"IRI": await getFullName(name, namespace)}
 				count++;
 			} else if(name && !namespace){
@@ -2550,8 +2647,12 @@ async function getNameAndNamespace(nameNamespaceTable, elemOWLGrEd, compartment,
         }
     }
 
-    if(typeof name !== "undefined" && name !== null && name.indexOf(":") !== -1){
-      [namespace, name] = name.split(":");
+    if (typeof name === "string" && !isAbsoluteExportName(name) && !name.startsWith("_:")) {
+      const colon = name.indexOf(":");
+      if (colon >= 0) {
+        namespace = name.slice(0, colon);
+        name = name.slice(colon + 1);
+      }
     }
 
     if (nameNamespaceTable.namespace) {
@@ -2563,10 +2664,29 @@ async function getNameAndNamespace(nameNamespaceTable, elemOWLGrEd, compartment,
     return [name, namespace];
 }
 
+function isAbsoluteExportName(name) {
+    return /^<[^>]+>$/.test(name) || /^(?:[a-z][a-z0-9+.-]*:\/\/|urn:|file:|mailto:|tag:|did:)/i.test(name);
+}
+
+function isNamedClassReference(name) {
+    if (typeof name !== "string" || !name) return false;
+    if (isAbsoluteExportName(name)) return !/\s/.test(name);
+    if (/^[\p{L}\p{N}\p{M}_.:-]+$/u.test(name)) return true;
+    const separator = name.indexOf(":");
+    if (separator < 0) return false;
+    const prefix = name.slice(0, separator);
+    const local = name.slice(separator + 1);
+    return (prefix === "" || Object.hasOwn(namespaceTable, prefix)) && /^[^\s<>{}"]+$/u.test(local);
+}
+
 async function getFullName(name, namespace) {
-    if(name.indexOf(":") !== -1 && typeof namespace === "undefined"){
-		[namespace, name] = name.split(":");
-	}
+    if (isAbsoluteExportName(name)) return name.startsWith("<") ? name.slice(1, -1) : name;
+    if (name.startsWith("_:")) return name;
+    const colon = name.indexOf(":");
+    if (colon >= 0 && namespace === undefined) {
+        namespace = name.slice(0, colon);
+        name = name.slice(colon + 1);
+    }
 	if ((name === "Thing" || name === "Nothing") &&
 		(namespace === undefined ||
 		 namespace === null ||
@@ -2593,6 +2713,14 @@ async function getFullName(name, namespace) {
 }
 
 async function getAnnotationPropertyName(name, namespace) {
+    if (!name) return null;
+    if (isAbsoluteExportName(name)) return getFullName(name, namespace);
+    if (name.includes(":")) {
+        const separator = name.indexOf(":");
+        const prefix = name.slice(0, separator);
+        const knownNamespace = namespaceTable[prefix] || functionalBuiltInPrefixes[prefix];
+        return knownNamespace ? knownNamespace + name.slice(separator + 1) : getFullName(name, namespace);
+    }
     let ns_uri_table_annot = [];
 	ns_uri_table_annot["backwardcompatiblewith"] = "owl:backwardCompatibleWith"
 	ns_uri_table_annot["deprecated"] = "owl:deprecated"
@@ -2906,6 +3034,21 @@ async function getHorizontalForkDisjointComplete(elem, superClassId){
 }
 
 
+async function qualifierTypeIri(type, ontology) {
+  if (/^<[^>]+>$/.test(type)) return type.slice(1, -1);
+  if (/^(https?:\/\/|urn:)/.test(type)) return type;
+  if (type.includes(":") || Object.hasOwn(ontology.Class, type)) return getFullName(type);
+  const expression = await getTypeExpression(type, ontology);
+  return typeof expression === "string" ? expression : getFullName(type);
+}
+
+async function qualifierValueFields(type, value, ontology, rdf12) {
+  if (type === "IRI") return {IRI: /^<[^>]+>$/.test(value) ? value.slice(1, -1) :
+    /^(https?:\/\/|urn:)/.test(value) ? value : await getFullName(value)};
+  if (type?.startsWith("@")) return {language: type.slice(1)};
+  return {type: rdf12 && type ? await qualifierTypeIri(type, ontology) : await getTypeExpression(type, ontology)};
+}
+
 async function getTypeExpression(dataType, ontology) {
 
   const builtInDatatypePrefixes = {
@@ -2956,14 +3099,8 @@ async function getTypeExpression(dataType, ontology) {
 
   if (foundKey) {
 	return builtInDatatypePrefixes[foundKey] + foundKey;
-  } else if(typeof ontology !== "undefined" && typeof ontology.DataType[dataType] !== "undefined"){
-	let name;
-	let namespace;
-	if(dataType !== null && dataType.indexOf(":") !== -1){
-      [namespace, name] = dataType.split(":");
-    }
-	let prefixedName = await getFullName(name, namespace);
-	return prefixedName;
+  } else if (ontology?.DataType && Object.hasOwn(ontology.DataType, dataType)) {
+    return getFullName(dataType);
   } else {
 	 let parsed_exp_data = data_range_grammar_parser_OWLGrEd.parse(dataType, {});
 	 return parsed_exp_data;
@@ -2989,5 +3126,4 @@ function removeDuplicatesById(elements) {
   return unique;
 }
 
-export {
-}
+export { defaultDiagramExportFormat, diagramExportFormatGroups, diagramExportFormats, diagramExportFileStem, exportDiagram };
