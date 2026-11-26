@@ -1,245 +1,127 @@
 import { Template } from 'meteor/templating';
-import { Interpreter } from '/imports/client/lib/interpreter'
-import { Projects, Elements, Compartments, CompartmentTypes } from '/imports/db/platform/collections'
-import { process_sub_compart_types } from '/imports/platform/client/templates/diagrams/dialog/subCompartments'
-import { Dialog } from '/imports/platform/client/js/interpretator/Dialog'
-import { Utilities } from '/imports/platform/client/js/utilities/utils.js'
-import { Create_New_OWLGrEd_Element, Create_OWLGrEd_Element } from '../js/OWLGrEd_Element.js';
+import { ReactiveVar } from 'meteor/reactive-var';
+import { Elements, Compartments, CompartmentTypes } from '/imports/db/platform/collections';
+import { Dialog } from '/imports/platform/client/js/interpretator/Dialog';
+import { Create_OWLGrEd_Element } from '../js/OWLGrEd_Element.js';
 
-import './add_property_chain_form_OWLGrEd.html'
+import './add_property_chain_form_OWLGrEd.html';
+
+Template.AddPropertyChain_OWLGrEd.onCreated(function() {
+  this.chainRows = new ReactiveVar([]);
+  this.nextChainRowId = 0;
+  this.chainEdit = null;
+});
+
+Template.AddPropertyChain_OWLGrEd.onRendered(function() {
+  this.chainModal = this.$('#add-property-chain-form-owlgred');
+  this.chainModal.on('show.bs.modal.owlgredChain', () => {
+    // The parent selects the compartment immediately before opening the modal.
+    const elementId = Session.get('activeElement');
+    const compartmentTypeId = this.data._id;
+    const selectedChainId = Session.get('multFieldCompartmentId');
+    const type = CompartmentTypes.findOne({ _id: compartmentTypeId });
+    const compartment = selectedChainId && Compartments.findOne({
+      _id: selectedChainId, elementId, compartmentTypeId
+    });
+    this.chainEdit = { elementId, compartmentTypeId, compartmentId: compartment?._id };
+    const chainName = type?.name;
+    const cell = compartment?.subCompartments?.[chainName]?.[chainName]?.PropertyChain;
+    this.chainRows.set(readChainRows(cell).map(row => ({ ...row, _id: ++this.nextChainRowId })));
+  });
+});
+
+Template.AddPropertyChain_OWLGrEd.onDestroyed(function() {
+  this.chainModal?.off('.owlgredChain');
+});
 
 Template.AddPropertyChain_OWLGrEd.helpers({
-
-	key_obj: function() {
-		var data_in = Template.currentData();
-		if (!data_in) {
-			return;
-		}
-
-		var compart_type_id = data_in["compartmentTypeId"];
-		var compart = Compartments.findOne({_id: Session.get("multFieldCompartmentId")});
-		var fields = [];
-
-		var compart_type = CompartmentTypes.findOne({_id: compart_type_id});
-		if (!compart_type) {
-			return {fields: fields};
-		}
-
-		var sub_compartment;
-		var compart_id;
-
-		if (compart) {
-			sub_compartment = compart["subCompartments"][compart_type["name"]];
-			compart_id = compart["_id"];
-		}
-
-		process_sub_compart_types(compart_type["subCompartmentTypes"], fields, sub_compartment);
-
-		for (let field = 0; field < fields.length; field++) {
-			fields[field][fields[field]["name"].replace(/\s/g, '').replace(/-/g, '')] = true;
-
-			const fieldValue = fields[field]["field_value"];
-
-			if (fieldValue !== null && fieldValue !== "") {
-				try {
-					fields[field]["field_value"] = JSON.parse(fieldValue);
-				} catch (e) {
-					console.warn("Invalid JSON:", fieldValue);
-				}
-			}
-		}
-
-		if (
-			typeof fields[0] !== "undefined" &&
-			typeof fields[0]["field_value"] !== "undefined" &&
-			fields[0]["field_value"] !== ""
-		) {
-			fields = transformFields(fields[0]["field_value"]);
-		} else {
-			fields = [];
-		}
-
-		return {
-			_id: compart_type["_id"],
-			compartmentId: compart_id,
-			name: compart_type["name"],
-			label: compart_type["label"],
-			fields: fields,
-		};
-	},
-
+  chainRows() {
+    return Template.instance().chainRows.get();
+  }
 });
-
 
 Template.AddPropertyChain_OWLGrEd.events({
-  'click #ok-add-new-property-chain-owlgred': async function(e, templ) {
-
-	const result = [];
-
-	const rows = templ.findAll('#property-table tbody tr');
-
-	rows.forEach(row => {
-		const propertyInputRow = row.querySelector('td:nth-child(1) input');
-		const inverseCheckbox = row.querySelector('td:nth-child(2) input[type="checkbox"]');
-
-		const propertyValue = propertyInputRow?.value?.trim();
-		let propertyInput = propertyValue;
-
-		const isInverseValue = inverseCheckbox.checked;
-
-		if (isInverseValue) {
-			propertyInput = "inv(" + propertyInput + ")";
-		}
-
-		if (propertyValue) {
-			result.push({
-				name: "PropertyChain",
-				value: propertyValue,
-				input: propertyInput,
-				delimiter: " o ",
-				subCompartments: [
-					{ name: "Property", value: propertyValue, input: propertyInput },
-					{ name: "Inverse", value: isInverseValue, input: "" }
-				]
-			});
-		}
-	});
-
-	const chainProperties = result.map(item => item.input).join(' o ');
-
-	const selected_elem_id = Session.get("activeElement");
-	const elem = document.getElementById("add-property-chain-form-owlgred");
-	const act_el = await Elements.findOneAsync({_id: selected_elem_id});
-
-	if (!act_el) {
-		return;
-	}
-
-	const compart_type = await CompartmentTypes.findOneAsync({
-		_id: elem.getAttribute("compartmentTypeId")
-	});
-
-	if (!compart_type) {
-		return;
-	}
-
-	const chainCompartmentName = compart_type.name;
-
-	if (elem.getAttribute("compartmentId") === null) {
-
-		const owlgred_obj = await Create_OWLGrEd_Element(selected_elem_id);
-
-		await owlgred_obj.addCompartmentSubCompartments2(chainCompartmentName, [
-			{
-				name: "PropertyChain",
-				input: chainProperties,
-				value: JSON.stringify(result)
-			}
-		]);
-
-	} else {
-
-		const compart = await Compartments.findOneAsync({
-			_id: elem.getAttribute("compartmentId"),
-			compartmentTypeId: compart_type["_id"],
-			elementId: selected_elem_id
-		});
-
-		if (typeof compart !== "undefined") {
-
-			let attribute =
-				compart.subCompartments?.[chainCompartmentName]?.[chainCompartmentName];
-
-			if (attribute && attribute.PropertyChain) {
-				attribute.PropertyChain.input = JSON.stringify(result);
-				attribute.PropertyChain.value = chainProperties;
-			}
-
-			let value = Dialog.buildCompartmentValue(
-				compart_type,
-				chainProperties,
-				chainProperties
-			);
-
-			Dialog.updateCompartmentValue(
-				compart_type,
-				selected_elem_id,
-				chainProperties,
-				value,
-				elem.getAttribute("compartmentId"),
-				null,
-				null,
-				compart.subCompartments
-			);
-		}
-	}
-
-	rows.forEach(row => row.remove());
+  'click #add-chain-row-btn'(event, template) {
+    event.preventDefault();
+    template.chainRows.set([...template.chainRows.get(), {
+      _id: ++template.nextChainRowId, property: '', inverse: false
+    }]);
   },
 
-	'click #cancel-add-new-property-chain-owlgred': function(e, templ) {
-	  const rows = templ.findAll('#property-table tbody tr');
-	  rows.forEach(row => row.remove());
-	},
+  'click .delete-btn'(event, template) {
+    event.preventDefault();
+    template.chainRows.set(template.chainRows.get().filter(row => row._id !== this._id));
+  },
 
+  async 'click #ok-add-new-property-chain-owlgred'(event, template) {
+    const edit = template.chainEdit;
+    if (!edit) return;
+    const { elementId, compartmentTypeId, compartmentId } = edit;
+    const rows = template.findAll('#property-table tbody tr').map(row => ({
+      property: row.querySelector('.property-select').value.trim(),
+      inverse: row.querySelector('.is-inverse-checkbox').checked
+    }));
 
-	'click #add-key-row-btn': function(e, templ) {
-		e.preventDefault();
+    const element = await Elements.findOneAsync({ _id: elementId });
+    if (!element) return;
+    const type = await CompartmentTypes.findOneAsync({ _id: compartmentTypeId, elementTypeId: element.elementTypeId });
+    if (!type || !['PropertyChains', 'PropertyChainsInv'].includes(type.name)) return;
+    const chainName = type.name;
+    const memberName = chainName === 'PropertyChainsInv' ? 'PropertyChainInv' : 'PropertyChain';
+    const result = rows.filter(row => row.property).map(({property, inverse}) => {
+      const input = inverse ? `inv(${property})` : property;
+      return {
+        name: memberName, value: property, input, delimiter: ' o ',
+        subCompartments: [
+          { name: 'Property', value: property, input },
+          { name: 'Inverse', value: inverse, input: '' }
+        ]
+      };
+    });
+    const display = result.map(row => row.input).join(' o ');
+    const json = JSON.stringify(result);
 
-		const tbody = templ.find('#property-table tbody');
-		if (!tbody) {
-			console.warn("Property chain table body not found");
-			return;
-		}
+    if (!compartmentId) {
+      const box = await Create_OWLGrEd_Element(elementId);
+      await box.addCompartmentSubCompartments2(chainName, [{ name: 'PropertyChain', input: display, value: json }]);
+      return;
+    }
 
-		const newRow = document.createElement('tr');
-
-		newRow.innerHTML = `
-			<td>
-				<input class="form-control property-select" type="text" name="product" autocomplete="off" list="productName" />
-				<datalist id="productName">
-					<option value="">Select a property</option>
-				</datalist>
-			</td>
-			<td style="text-align: center; vertical-align: middle;">
-				<input
-					type="checkbox"
-					class="is-inverse-checkbox"
-				/>
-			</td>
-			<td>
-				<button type="button" class="btn btn-sm btn-danger delete-btn">
-					<i class="fa fa-trash"></i> Delete
-				</button>
-			</td>
-		`;
-
-		tbody.appendChild(newRow);
-	},
-
-	'click .delete-btn': function (event, template) {
-		event.preventDefault();
-		// Remove the row containing the clicked delete button
-		const row = event.currentTarget.closest('tr');
-		if (row) {
-		  row.remove();
-		}
-	},
+    const compartment = await Compartments.findOneAsync({ _id: compartmentId, compartmentTypeId, elementId });
+    if (!compartment) return;
+    const subCompartments = compartment.subCompartments ?? {};
+    subCompartments[chainName] ??= {};
+    const group = subCompartments[chainName][chainName] ??= {};
+    group.PropertyChain = { ...group.PropertyChain, input: json, value: display };
+    const value = Dialog.buildCompartmentValue(type, display, display);
+    Dialog.updateCompartmentValue(type, elementId, display, value, compartmentId, null, null, subCompartments);
+  }
 });
 
-
-function transformFields(field_value) {
-  return field_value.map(field => {
-    const propertyObj = field.subCompartments.find(sc => sc.name === "Property");
-    const inverseObj = field.subCompartments.find(sc => sc.name === "Inverse");
-
-    const property = propertyObj ? propertyObj.value || propertyObj.input : "";
-    const inverseVal = inverseObj ? inverseObj.value : false;
-
-    return {
-      Property: property,
-      InverseTrue: inverseVal === true ? "checked" : "",
-      InverseFalse: inverseVal === false ? "selected" : ""
-    };
+function readChainRows(cell) {
+  let members;
+  for (const stored of [cell?.input, cell?.value]) {
+    try {
+      const parsed = typeof stored === 'string' ? JSON.parse(stored) : stored;
+      if (Array.isArray(parsed)) {
+        members = parsed;
+        break;
+      }
+    } catch {
+      // The other cell field may contain the JSON instead of the display text.
+    }
+  }
+  if (!members && cell?.Property) {
+    members = [{ value: cell.Property.input || cell.Property.value,
+      inverse: cell.Inverse?.input === '' ? cell.Inverse.value : cell.Inverse?.input ?? cell.Inverse?.value }];
+  }
+  return (members ?? []).map(member => {
+    const parts = Array.isArray(member?.subCompartments) ? member.subCompartments : [];
+    const property = parts.find(part => part?.name === 'Property');
+    const inverse = parts.find(part => part?.name === 'Inverse');
+    const raw = typeof member === 'string' ? member : property?.value || member?.value || member?.iri || property?.input || member?.input || '';
+    const flag = member?.inverse ?? (inverse?.input === '' ? inverse.value : inverse?.input ?? inverse?.value);
+    const wrapped = typeof raw === 'string' && raw.match(/^inv\s*\(\s*(.*?)\s*\)$/i);
+    return { property: wrapped ? wrapped[1] : raw, inverse: !!wrapped || flag === true || flag === 'true' };
   });
 }

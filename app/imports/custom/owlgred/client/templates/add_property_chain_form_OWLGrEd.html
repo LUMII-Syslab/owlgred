@@ -58,9 +58,7 @@
   background-color: #0069d9;
 }
 </style>
-  {{#with key_obj}}
-	<!-- Modal for new document -->
-    <div id="add-property-chain-form-owlgred" class="modal fade row-form compart-type" data-backdrop="static" data-keyboard="false" compartmentId={{compartmentId}} compartmentTypeId={{_id}}>
+    <div id="add-property-chain-form-owlgred" class="modal fade row-form compart-type" data-backdrop="static" data-keyboard="false" compartmentTypeId={{_id}}>
 
         <div class="modal-dialog">
             <div class="modal-content">
@@ -80,20 +78,17 @@
 							  </tr>
 							</thead>
 							<tbody>
-							{{#each fields}}
+							{{#each chainRows}}
 
 							  <tr>
 								<td>
-								  <input class="form-control property-select" type="text" name="product" list="productName" autocomplete="off" value="{{Property}}"/>
-									<datalist id="productName">
-
-									</datalist>
+								  <input class="form-control property-select" type="text" name="product" list="chain-properties-{{../_id}}" autocomplete="off" value="{{property}}"/>
 								</td>
 								<td style="text-align: center; vertical-align: middle;">
 								  <input
 									type="checkbox"
 									class="is-inverse-checkbox"
-									{{InverseTrue}}
+									checked={{inverse}}
 								  />
 								</td>
 								<td>
@@ -106,7 +101,8 @@
 
 							</tbody>
 						  </table>
-						  <button id="add-key-row-btn" type="button" class="btn btn-primary">
+						  <datalist id="chain-properties-{{_id}}"></datalist>
+						  <button id="add-chain-row-btn" type="button" class="btn btn-primary">
 							<i class="fa fa-plus"></i> Add
 						  </button>
 						</div>
@@ -122,5 +118,4 @@
         </div><!-- /.modal-dialog -->
 
     </div><!-- /.modal -->
-  {{/with}}
 </template>

@@ -38,6 +38,7 @@ Interpreter.customMethods({
 });
 
 var currentFocus = 0;
+let completionSession = null;
 
 
 const autoCompletionExpression = async function(e) {
@@ -61,31 +62,19 @@ const autoCompletionTypeExpression = async function(e) {
 }
 
 const autoCompletion = async function(e) {
-
-	removeMessage();
-	// if ((e.ctrlKey || e.metaKey) && (e.keyCode === 32 || e.keyCode === 0)) {
-	// if (!isAutocompletionActive() && e.keyCode !== 27 && e.keyCode !== 9) {
-	if (isAutocompletionKey(e) && !isAutocompletionActive()) {
-		await delay(1);
-		var elem = document.activeElement;
-
-		var text = e.originalEvent.target.value;
-		var textBefore = text.substring(0, elem.selectionStart);
-		var continuations = await runCompletionNew(textBefore, text, textBefore.length, symbolTable);
-
-		if(typeof continuations == "string" && continuations.startsWith("ERROR")){
-			errorMessage(continuations, elem);
-			elem.addEventListener("keyup", keyUpHandler);
-			elem.addEventListener("click", clickHandler);
-			//autocomplete(elem, continuations);
-		} else if(typeof continuations == "string" &&  continuations == "leaveOldRessult"){
-
-		}else{
-			elem.addEventListener("keyup", keyUpHandler);
-			elem.addEventListener("click", clickHandler);
-			await autocomplete(elem, continuations);
-		}
-	}
+	const input = e.originalEvent.target;
+	if (!isAutocompletionKey(e) || typeof input.selectionStart !== 'number') return;
+	e.preventDefault();
+	if (completionSession?.input === input &&
+		(completionSession.pending || isAutocompletionActive())) return;
+	closeAllLists();
+	const session = {input, listId: null, pending: false, request: 0};
+	completionSession = session;
+	input.addEventListener('keydown', keyDownHandler);
+	input.addEventListener('keyup', keyUpHandler);
+	input.addEventListener('click', closeAllLists);
+	input.addEventListener('blur', closeAllLists);
+	await requestAndProcessContinuations(session);
 }
 
 const autoCompletionCleanup = function() {
@@ -96,8 +85,6 @@ const autoCompletionCleanup = function() {
 	schemaNameFromABS = null;
 	schemaNames = [];
 }
-
-const delay = ms => new Promise(res => setTimeout(res, ms));
 
 const isAutocompletionActive = function() {
 	const aList = document.getElementById('autocomplete-list');
@@ -122,41 +109,59 @@ const isAutocompletionKey = function(e) {
 	return ev.location === 0 && !AUTOCOMPLETE_EXCLUSIONS.includes(ev.key);
 }
 
-async function requestAndProcessContinuations(textBefore, text, cursorPosition, symbolTable) {
-	var continuations = await runCompletionNew(textBefore, text, textBefore.length, symbolTable);
-
-	if (typeof continuations == "string" && continuations.startsWith("ERROR")){
-		errorMessage(continuations,  document.activeElement);
-		closeAllLists();
-	}else{
-		await autocomplete(document.activeElement, continuations);
+async function requestAndProcessContinuations(session) {
+	if (completionSession !== session) return;
+	const {input} = session;
+	if (input.list && session.listId === null) {
+		// A native datalist popup follows the input's list association.
+		// Keep the datalist and its options in the DOM while it is disconnected.
+		session.listId = input.getAttribute('list');
+		input.removeAttribute('list');
+	}
+	const request = ++session.request;
+	session.pending = true;
+	removeMessage();
+	const text = input.value;
+	const textBefore = text.substring(0, input.selectionStart);
+	try {
+		const continuations = await runCompletionNew(textBefore, text, textBefore.length, symbolTable);
+		if (completionSession !== session || request !== session.request) return;
+		if (document.activeElement !== input) {
+			closeAllLists();
+			return;
+		}
+		if (typeof continuations === 'string' && continuations.startsWith('ERROR')) {
+			removeCompletionMenu();
+			restoreDefaultDropdown(session);
+			errorMessage(continuations, input);
+		} else if (continuations !== 'leaveOldRessult' || !isAutocompletionActive()) {
+			autocomplete(input, continuations);
+		}
+	} catch (error) {
+		if (completionSession === session && request === session.request) closeAllLists();
+		throw error;
+	} finally {
+		if (request === session.request) session.pending = false;
 	}
 }
 
 var requestAndProcessContinuationsDebounced = _.debounce(requestAndProcessContinuations, 300);
 
 function keyUpHandler(e){
-	if (e.keyCode === 8){
-		var m = document.getElementById("message");
-		if(m !== null) {
-			removeMessage();
-			const text = e.target.value;
-			let textBefore = text.substring(0, e.target.selectionStart);
-			requestAndProcessContinuationsDebounced(textBefore, text, textBefore.length, symbolTable);
-		}
-	}
-
-	if (e.keyCode !== 40 && e.keyCode !== 38 && e.keyCode !== 13 && e.keyCode !== 9 && e.keyCode !== 27){
-		if(document.getElementsByClassName("autocomplete-items").length > 0){
-			removeMessage();
-			const text = e.target.value;
-			let textBefore = text.substring(0, e.target.selectionStart);
-			requestAndProcessContinuationsDebounced(textBefore, text, textBefore.length, symbolTable);
-		}
+	if ((e.code === 'Space' && (e.ctrlKey || e.metaKey)) ||
+		[40, 38, 13, 9, 27].includes(e.keyCode)) return;
+	if (completionSession?.input === e.target && (isAutocompletionActive() ||
+		completionSession.pending || (e.keyCode === 8 && document.getElementById('message')))) {
+		requestAndProcessContinuationsDebounced(completionSession);
 	}
 }
 
 function keyDownHandler(e){
+	if (e.keyCode === 27 && (isAutocompletionActive() || completionSession?.pending)) {
+		e.preventDefault();
+		closeAllLists();
+		return false;
+	}
 
 	if (!isAutocompletionActive()) return;
 	const aList = document.getElementById("autocomplete-list");
@@ -192,17 +197,7 @@ function keyDownHandler(e){
 		if (currentFocus > -1) {
 			if (listItems) listItems[currentFocus].click();
 		}
-	} else if (e.keyCode === 27) { //ESC
-		e.preventDefault();
-		closeAllLists();
-		return false;
 	}
-}
-
-function clickHandler(e){
-	closeAllLists();
-	//var elem = document.activeElement;
-	//elem.removeEventListener("keyup", keyUpHandler);
 }
 
 function autocomplete(inp, continuations) {
@@ -234,20 +229,9 @@ function autocomplete(inp, continuations) {
 	};
 
 	removeMessage();
-	var cursorPosition = inp.selectionStart;
-
-	var a, b, i, val = inp.value;
-
-    /*close any already open lists of autocompleted values*/
-    closeAllLists();
-
-	if (typeof continuations === 'string') { // should not happen
-		// continuations = { prefix: '', suggestions: []}
-		return;
-	}
-	if (typeof continuations.suggestions === "undefined" || continuations.suggestions.length === 0) {
-		// continuations.suggestions.push({type: 0, name: '-- no suggestions found --'});
-		// continuations.suggestions.push({type: 0, name: ''});
+	removeCompletionMenu();
+	if (!continuations?.suggestions?.length || inp.parentElement?.tagName !== 'DIV') {
+		closeAllLists();
 		return;
 	}
 
@@ -259,59 +243,49 @@ function autocomplete(inp, continuations) {
 
 	ss.sort((a, b) => b.priority - a.priority);
 
-	if (inp.parentElement && inp.parentElement.tagName === "DIV") {
+	/*create a DIV element that will contain the items (values):*/
+	const a = document.createElement("DIV");
 
-		/*create a DIV element that will contain the items (values):*/
-		a = document.createElement("DIV");
+	a.style.display = 'block';
+	a.style.position = 'auto';
+	a.style.width = '100%';
+	a.style.maxHeight = '200px';
+	a.style.overflow = 'hidden';
+	a.style.overflowY = 'auto';
+	a.style.listStyle = 'none';
+	a.style.padding = '2px';
+	a.style.margin = 0;
+	a.style.border = '1px solid #bbb';
+	a.style.backgroundColor = '#efefef';
+	a.style.boxShadow = '0px 0px 6px 1px rgba(128,128,128,0.3)';
+	a.style.borderRadius = '4px';
 
-		a.style.display = 'block';
-		a.style.position = 'auto';
-		a.style.width = '100%';
-		a.style.maxHeight = '200px';
-		a.style.overflow = 'hidden';
-		a.style.overflowY = 'auto';
-		a.style.listStyle = 'none';
-		a.style.padding = '2px';
-		a.style.margin = 0;
-		a.style.border = '1px solid #bbb';
-		a.style.backgroundColor = '#efefef';
-		a.style.boxShadow = '0px 0px 6px 1px rgba(128,128,128,0.3)';
-		a.style.borderRadius = '4px';
+	a.setAttribute("id", "autocomplete-list");
+	a.setAttribute("class", "autocomplete-items");
 
-		a.setAttribute("id", "autocomplete-list");
-		a.setAttribute("class", "autocomplete-items");
+	/*append the DIV element as a child of the autocomplete container:*/
+	inp.parentNode.appendChild(a);
 
-		/*append the DIV element as a child of the autocomplete container:*/
-		inp.parentNode.appendChild(a);
+	for (let [i, sugg] of ss.entries()) {
+		/*create a DIV element for each matching element:*/
+		const b = document.createElement("DIV");
 
-		for (let [i, sugg] of ss.entries()) {
-			/*create a DIV element for each matching element:*/
-			b = document.createElement("DIV");
+		b.innerHTML = `<span style='color: #808080'>${continuations.prefix}</span><span style='font-weight: 900; color: ${colorForType(sugg.type)}'>${sugg.name}</span>`;
+		b.innerHTML += ` <span style='color: #c0c0c0; float: right'>(${descriptionForType(sugg.type)})</span>`;
+		/*insert a input field that will hold the current array item's value:*/
+		b.innerHTML += `<input type='hidden' value='${sugg.name}' name='suggestion'>`;
+		b.innerHTML += `<input type='hidden' value='${continuations.prefix}' name='prefix'>`;
 
-			b.innerHTML = `<span style='color: #808080'>${continuations.prefix}</span><span style='font-weight: 900; color: ${colorForType(sugg.type)}'>${sugg.name}</span>`;
-			b.innerHTML += ` <span style='color: #c0c0c0; float: right'>(${descriptionForType(sugg.type)})</span>`;
-			/*insert a input field that will hold the current array item's value:*/
-			b.innerHTML += `<input type='hidden' value='${sugg.name}' name='suggestion'>`;
-			b.innerHTML += `<input type='hidden' value='${continuations.prefix}' name='prefix'>`;
+		// Keep the input focused until the click selects the suggestion.
+		b.addEventListener('mousedown', e => e.preventDefault());
+		b.addEventListener('click', async function() {
+			closeAllLists();
+			await updateInputValue(inp, continuations.prefix, sugg.name);
+		});
 
-			/*execute a function when someone clicks on the item value (DIV element):*/
-			b.addEventListener("click", async function(e) {
-				/*insert the value for the autocomplete text field:*/
-				// var inputValue = generateInputValue(inp.value, this.getElementsByTagName("input")[0].value, cursorPosition);
-				// inp.value = inputValue;
-				await updateInputValue(inp, continuations.prefix, sugg.name);
-				/*close the list of autocompleted values,(or any other open lists of autocompleted values:*/
-				closeAllLists();
-				inp.focus();
-			});
+		if (i === currentFocus) b.style.backgroundColor = '#f8c26c';
+		a.appendChild(b);
 
-			if (i === currentFocus) b.style.backgroundColor = '#f8c26c';
-			a.appendChild(b);
-
-		}
-
-		inp.removeEventListener("keydown", keyDownHandler);
-		inp.addEventListener("keydown", keyDownHandler);
 	}
 }
 
@@ -332,16 +306,28 @@ function removeActive(x) {
 	}
 }
 
-function closeAllLists(elmnt) {
-    /*close all autocomplete lists in the document, except the one passed as an argument:*/
-    var x = document.getElementsByClassName("autocomplete-items");
-
-    for(let i = 0; i < x.length; i++) {
-      if (elmnt !== x[i] && elmnt !== document.activeElement) {
-        x[i].parentNode.removeChild(x[i]);
-	  }
-	}
+function removeCompletionMenu() {
+	document.getElementById('autocomplete-list')?.remove();
 	currentFocus = 0;
+}
+
+function restoreDefaultDropdown(session) {
+	const {input, listId} = session;
+	if (listId !== null && !input.hasAttribute('list')) input.setAttribute('list', listId);
+	session.listId = null;
+}
+
+function closeAllLists() {
+	removeCompletionMenu();
+	if (!completionSession) return;
+	const session = completionSession;
+	completionSession = null;
+	const {input} = session;
+	input.removeEventListener('keydown', keyDownHandler);
+	input.removeEventListener('keyup', keyUpHandler);
+	input.removeEventListener('click', closeAllLists);
+	input.removeEventListener('blur', closeAllLists);
+	restoreDefaultDropdown(session);
 }
 
 async function updateInputValue(input, prefix, suggestion) {

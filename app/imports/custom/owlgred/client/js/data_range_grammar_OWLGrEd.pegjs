@@ -118,7 +118,7 @@ RestrictionValue
 -------------------------- */
 
 LiteralList
-  = first:Literal rest:(WhitespaceStar "," WhitespaceStar Literal)+
+  = first:Literal rest:(WhitespaceStar "," WhitespaceStar Literal)*
     {
       return listFromFirstTail(first, rest, 3);
     }
