@@ -3,9 +3,9 @@ import { connectedAnnotationExportValue } from './connectedAnnotation_OWLGrEd.js
 import { Utilities } from '/imports/platform/client/js/utilities/utils.js'
 import { Elements, ElementTypes, Diagrams, Compartments } from '/imports/db/platform/collections'
 import { Dialog } from '/imports/platform/client/js/interpretator/Dialog'
-import * as class_expression_grammar_parser_OWLGrEd from '/imports/custom/owlgred/client/js/class_expression_grammar_parser_OWLGrEd.js'
-import * as data_range_grammar_parser_OWLGrEd from '/imports/custom/owlgred/client/js/data_range_grammar_parser_OWLGrEd.js'
-import * as export_grammar_parser_OWLGrEd from '/imports/custom/owlgred/client/js/export_grammar_parser_OWLGrEd.js'
+import * as class_expression_grammar_parser_OWLGrEd from '/imports/custom/owlgred/client/js/grammars/class_expression_grammar_parser_OWLGrEd.js'
+import * as data_range_grammar_parser_OWLGrEd from '/imports/custom/owlgred/client/js/grammars/data_range_grammar_parser_OWLGrEd.js'
+import * as export_grammar_parser_OWLGrEd from '/imports/custom/owlgred/client/js/grammars/export_grammar_parser_OWLGrEd.js'
 import { Create_OWLGrEd_Element } from './OWLGrEd_Element.js';
 import {generateN3Syntax} from '/imports/custom/owlgred/client/js/export_N3_OWLGrEd.js'
 import {generateFunctionalSyntax, functionalBuiltInPrefixes} from './export_FunctionalSyntax_OWLGrEd.js';

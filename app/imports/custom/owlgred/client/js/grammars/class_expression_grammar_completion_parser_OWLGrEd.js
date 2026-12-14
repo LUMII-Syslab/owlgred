@@ -1,4 +1,4 @@
-const { Create_OWLGrEd_Element } = require("./OWLGrEd_Element");
+const { Create_OWLGrEd_Element } = require("../OWLGrEd_Element");
 const { Elements, ElementTypes, Diagrams } = require("/imports/db/platform/collections");
 
   "use strict";

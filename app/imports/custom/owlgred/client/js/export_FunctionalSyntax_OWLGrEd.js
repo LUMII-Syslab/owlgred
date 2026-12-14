@@ -1,4 +1,4 @@
-import { isAnonymousIndividual } from './functionalSyntaxParser_OWLGrEd.js';
+import { isAnonymousIndividual } from './shared/functionalSyntaxParser_OWLGrEd.js';
 import { datatypeToTerm, FACET_MAP, iriAstToNamedNode, numericHasValueLiteral } from './export_N3_OWLGrEd.js';
 import { OWLGRED_EXT } from './qualifiersRdf12_OWLGrEd.js';
 
