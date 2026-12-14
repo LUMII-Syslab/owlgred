@@ -5,9 +5,8 @@ import { Dialog } from '/imports/platform/client/js/interpretator/Dialog'
 import * as class_expression_grammar_parser_OWLGrEd from '/imports/custom/owlgred/client/js/grammars/class_expression_grammar_parser_OWLGrEd.js'
 import * as data_range_grammar_parser_OWLGrEd from '/imports/custom/owlgred/client/js/grammars/data_range_grammar_parser_OWLGrEd.js'
 import * as export_grammar_parser_OWLGrEd from '/imports/custom/owlgred/client/js/grammars/export_grammar_parser_OWLGrEd.js'
-import { Create_OWLGrEd_Element } from './OWLGrEd_Element.js';
-import { saveOntologyInFormatOwlgred } from './export_OWLGrEd.js';
-import {generateN3Syntax} from '/imports/custom/owlgred/client/js/export_N3_OWLGrEd.js'
+import { Create_OWLGrEd_Element } from '../OWLGrEd_Element.js';
+import {generateN3Syntax} from './export_N3_OWLGrEd.js'
 
 let generateAxiom = true;
 let source = null;
@@ -18,7 +17,6 @@ Interpreter.customMethods({
 
   saveOntologyAsShaclOwlgred: async function(){
 	  let ontology = await saveOntologyInSHACLFormatOwlgred();
-	  // let ontology = await saveOntologyInFormatOwlgred();
 	  // console.log("OOOOOOOOOO", ontology) 
 	  generateSHACLRDFLibSyntax(ontology, "text/turtle");
   },

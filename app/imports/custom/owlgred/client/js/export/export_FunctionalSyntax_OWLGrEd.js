@@ -1,6 +1,6 @@
-import { isAnonymousIndividual } from './shared/functionalSyntaxParser_OWLGrEd.js';
+import { isAnonymousIndividual } from '../shared/functionalSyntaxParser_OWLGrEd.js';
 import { datatypeToTerm, FACET_MAP, iriAstToNamedNode, numericHasValueLiteral } from './export_N3_OWLGrEd.js';
-import { OWLGRED_EXT } from './qualifiersRdf12_OWLGrEd.js';
+import { OWLGRED_EXT } from '../qualifiersRdf12_OWLGrEd.js';
 
 export const functionalBuiltInPrefixes = Object.freeze({
   owl: 'http://www.w3.org/2002/07/owl#',

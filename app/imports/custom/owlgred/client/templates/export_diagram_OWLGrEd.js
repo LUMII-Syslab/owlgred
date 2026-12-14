@@ -5,7 +5,7 @@ import { Interpreter } from '/imports/client/lib/interpreter';
 import { Diagrams } from '/imports/db/platform/collections';
 import {
   defaultDiagramExportFormat, diagramExportFormatGroups, diagramExportFormats, diagramExportFileStem, exportDiagram
-} from '../js/export_OWLGrEd.js';
+} from '../js/export/export_OWLGrEd.js';
 import './export_diagram_OWLGrEd.html';
 
 const n3FormatGroups = diagramExportFormatGroups.filter(group => group.backend === 'n3');
