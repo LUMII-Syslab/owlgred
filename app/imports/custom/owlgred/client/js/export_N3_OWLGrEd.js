@@ -218,6 +218,181 @@ function generateN3Syntax(onto, format, nsTable, {rdf12 = false, filename} = {})
 
 
 	const writer = new Store();
+    // Allocate individual blank nodes from the same factory as all structural
+    // nodes. Diagram labels are keys and can never collide with RDF list cells.
+    const anonymousIndividuals = new Map();
+    const individualTerm = identifier => {
+      if (!identifier?.startsWith('_:')) return namedNode(identifier);
+      if (!anonymousIndividuals.has(identifier)) anonymousIndividuals.set(identifier, blankNode());
+      return anonymousIndividuals.get(identifier);
+    };
+    const add = (subject, predicate, object) => writer.addQuad(subject, namedNode(predicate), object);
+    const list = members => rdfList(writer, members);
+    const cardinalityLiteral = value => literal(String(value), namedNode(XSD + "nonNegativeInteger"));
+    const expressionTerm = expression => {
+      const result = classExpressionAstToN3(expression, expressionOptions);
+      writer.addQuads(result.quads);
+      return result.term;
+    };
+    const dataTerm = expression => {
+      const result = dataRangeAstToN3(expression, namespaceTable);
+      writer.addQuads(result.quads);
+      return result.rangeTerm;
+    };
+    const dataProperties = new Set(onto.DataProperty);
+    const expressionOptions = {
+      prefixes: namespaceTable,
+      individualTerm,
+      isObjectProperty: iri => !dataProperties.has(iri)
+    };
+
+    function classTerm(operand) {
+      if (operand?.Expression) return expressionTerm(operand.Expression);
+      if (typeof operand?.IRI === "string") return namedNode(operand.IRI);
+      if (!operand?.type) return null;
+      const restrictionType = operand.type.match(/^(Object|Data)(Min|Max|Exact)Cardinality$/);
+      const quantifier = {ObjectSomeValuesFrom: "someValuesFrom", ObjectAllValuesFrom: "allValuesFrom"}[operand.type];
+
+      if (operand.type === "ObjectUnionOf" || operand.type === "ObjectComplementOf") {
+        const value = operand.type === "ObjectUnionOf"
+          ? list(operand.axiom.map(classTerm)) : classTerm(operand.axiom);
+        if (!value) return null;
+        const result = blankNode();
+        add(result, RDF + "type", namedNode(OWL + "Class"));
+        add(result, OWL + (operand.type === "ObjectUnionOf" ? "unionOf" : "complementOf"), value);
+        return result;
+      }
+
+      if (!restrictionType && !quantifier) return null;
+      const [count, property, filler, inverse] = restrictionType ? operand.axiom : [null, ...operand.axiom];
+      const propertyTerm = property?.axiom?.type === "ObjectInverseOf" ? property.axiom.axiom : property;
+      if (!propertyTerm?.IRI) return null;
+      const propertyNode = namedNode(propertyTerm.IRI);
+      const inverseFlag = inverse ?? property?.inverseOf;
+      const isInverse = propertyTerm !== property || inverseFlag === true || inverseFlag === "true";
+      const isData = restrictionType?.[1] === "Data";
+      const hasFiller = !!(filler?.IRI || filler?.Expression || filler?.type);
+      const dataFiller = filler?.IRI ?? filler?.Expression ?? filler?.type;
+      const target = hasFiller && (isData
+        ? typeof dataFiller === "string" ? namedNode(dataFiller) : dataTerm(dataFiller)
+        : classTerm(filler));
+      if ((hasFiller || quantifier) && !target) return null;
+
+      const result = blankNode();
+      add(result, RDF + "type", namedNode(OWL + "Restriction"));
+      const onProperty = isInverse ? blankNode() : propertyNode;
+      if (isInverse) add(onProperty, OWL + "inverseOf", propertyNode);
+      add(result, OWL + "onProperty", onProperty);
+      if (quantifier) {
+        add(result, OWL + quantifier, target);
+      } else {
+        const [, , bound] = restrictionType;
+        const predicate = {
+          Min: target ? "minQualifiedCardinality" : "minCardinality",
+          Max: target ? "maxQualifiedCardinality" : "maxCardinality",
+          Exact: target ? "qualifiedCardinality" : "cardinality"
+        }[bound];
+        add(result, OWL + predicate, cardinalityLiteral(count.Number));
+        if (target) add(result, OWL + (isData ? "onDataRange" : "onClass"), target);
+      }
+      return result;
+    }
+
+    const graphicalAnnotations = [];
+    function writeAnnotatedGraphicalAxiom(axiom) {
+      if (axiom?.connectedAnnotation===true) {
+        const [predicate,subject,object,suffix] = axiom.axiom;
+        const property = annotationPropertyTypes[predicate.axiomSymbol] || predicate.axiomSymbol;
+        writer.addQuad(quad(individualTerm(subject.IRI),namedNode(property),
+          qualifierObject({...object,language:suffix?.language},individualTerm)));
+        return true;
+      }
+      if (!axiom?.annotations?.length) return false;
+      const operands = axiom.axiom;
+      const writeRows = subject => {
+        for (const row of axiom.annotations) add(subject,row.axiomSymbol,qualifierObject({...row.axiom, type:row.datatype, language:row.language},individualTerm));
+      };
+      const triple = (subject,predicate,object) => {
+        add(subject,predicate,object);
+        graphicalAnnotations.push(() => {
+          const annotation = blankNode();
+          add(annotation,RDF+'type',namedNode(OWL+'Axiom'));
+          add(annotation,OWL+'annotatedSource',subject);
+          add(annotation,OWL+'annotatedProperty',namedNode(predicate));
+          add(annotation,OWL+'annotatedTarget',object);
+          writeRows(annotation);
+        });
+      };
+      const group = (type,members) => {
+        const node = blankNode();
+        add(node,RDF+'type',namedNode(OWL+type));
+        add(node,OWL+'members',list(members));
+        graphicalAnnotations.push(() => writeRows(node));
+      };
+      const type = axiom.type;
+      if (type === 'SubClassOf') triple(classTerm(operands[0]),RDFS+'subClassOf',classTerm(operands[1]));
+      else if (type === 'EquivalentClasses' || type === 'DisjointClasses') {
+        const members = operands.map(classTerm);
+        if (type === 'DisjointClasses' && members.length > 2) group('AllDisjointClasses',members);
+        else for (let i=1;i<members.length;i++) triple(members[i-1],
+          OWL+(type === 'DisjointClasses' ? 'disjointWith' : 'equivalentClass'),members[i]);
+      } else if (type === 'SameIndividual' || type === 'SameAsIndivids' ||
+          type === 'DifferentIndividuals' || type === 'DifferentIndivids') {
+        const members = operands.map(item=>individualTerm(item.IRI));
+        const different = type.startsWith('Different');
+        if (different && members.length > 2) group('AllDifferent',members);
+        else for (let i=1;i<members.length;i++) triple(members[i-1],
+          OWL+(different ? 'differentFrom' : 'sameAs'),members[i]);
+      } else if (type === 'ClassAssertion') triple(individualTerm(operands[1].IRI),RDF+'type',classTerm(operands[0]));
+      else if (type === 'SubObjectPropertyOf') triple(namedNode(operands[0].IRI),RDFS+'subPropertyOf',namedNode(operands[1].IRI));
+      else if (type === 'ObjectPropertyAssertion') triple(individualTerm(operands[1].IRI),operands[0].IRI,
+        individualTerm(operands[2].IRI));
+      else if (type === 'NegativeObjectPropertyAssertion') {
+        const node = blankNode();
+        add(node,RDF+'type',namedNode(OWL+'NegativePropertyAssertion'));
+        add(node,OWL+'sourceIndividual',individualTerm(operands[1].IRI));
+        add(node,OWL+'assertionProperty',namedNode(operands[0].IRI));
+        add(node,OWL+'targetIndividual',individualTerm(operands[2].IRI));
+        graphicalAnnotations.push(() => writeRows(node));
+      } else return false;
+      return true;
+    }
+
+    function writeClassAxiom(type, operands) {
+      const predicate = {
+        EquivalentClasses: OWL + "equivalentClass",
+        DisjointClasses: OWL + "disjointWith",
+        SubClassOf: RDFS + "subClassOf"
+      }[type];
+      // On a class box, the list in the second argument is a list of
+      // individual rows. A separate group symbol uses a flat operand list.
+      if (!Array.isArray(operands)) {
+        const subject = classTerm(operands);
+        const object = classTerm(operands.type === "ObjectComplementOf"
+          ? {type: operands.type, axiom: operands.axiom} : operands.axiom);
+        if (subject && object) add(subject, predicate, object);
+      } else if (Array.isArray(operands[1])) {
+        if (!operands[1].length) return;
+        const subject = classTerm(operands[0]);
+        if (!subject) return;
+        for (const operand of operands[1]) {
+          const object = classTerm(operand);
+          if (object) add(subject, predicate, object);
+        }
+      } else if (operands.length >= 2 && operands.every(operand => operand?.IRI || operand?.Expression || operand?.type)) {
+        const members = operands.map(classTerm);
+        if (!members.every(Boolean)) return;
+        if (type === "DisjointClasses" && members.length > 2) {
+          const group = blankNode();
+          add(group, RDF + "type", namedNode(OWL + "AllDisjointClasses"));
+          add(group, OWL + "members", list(members));
+        } else {
+          for (const member of members.slice(1)) add(members[0], predicate, member);
+        }
+      }
+    }
+
+
 
 	for (const key of Object.keys(ontology)) {
 		if(key === "iri"){
@@ -274,6 +449,7 @@ function generateN3Syntax(onto, format, nsTable, {rdf12 = false, filename} = {})
 	for (const key of Object.keys(classes)) {
 	  for (const clazz of Object.keys(classes[key])) {
 		let axiomObject = classes[key][clazz];
+        if (writeAnnotatedGraphicalAxiom(axiomObject)) continue;
 
 		if (axiomObject.type === "Declaration" && axiomObject.axiom.type === "Class") {
 		  const classIRI = axiomObject.axiom.axiom.IRI;
@@ -328,6 +504,7 @@ function generateN3Syntax(onto, format, nsTable, {rdf12 = false, filename} = {})
 						domain.Expression,
 						{
 							prefixes: namespaceTable,
+							individualTerm,
 							isObjectProperty: (propIri) =>
 								!dataPropertySet.has(propIri)
 						}
@@ -414,264 +591,10 @@ function generateN3Syntax(onto, format, nsTable, {rdf12 = false, filename} = {})
 			}
 
 		}
-		else if (
-		  axiomObject.type === "EquivalentClasses" ||
-		  axiomObject.type === "DisjointClasses" ||
-		  axiomObject.type === "SubClassOf"
-		) {
-
-		  let typeList = {
-			EquivalentClasses: 'http://www.w3.org/2002/07/owl#equivalentClass',
-			SubClassOf: 'http://www.w3.org/2000/01/rdf-schema#subClassOf',
-			DisjointClasses: 'http://www.w3.org/2002/07/owl#disjointWith'
-		  };
-
-		  // complementOf
-		  if (
-			typeof axiomObject.axiom.type !== "undefined" &&
-			axiomObject.axiom.type === "ObjectComplementOf"
-		  ) {
-			const complement = blankNode();
-
-			writer.addQuad(
-			  quad(
-				complement,
-				namedNode('http://www.w3.org/1999/02/22-rdf-syntax-ns#type'),
-				namedNode('http://www.w3.org/2002/07/owl#Class')
-			  )
-			);
-			let classIRI = axiomObject.axiom.axiom.IRI;
-			if(classIRI) classIRI = namedNode(classIRI);
-			  else if(axiomObject.axiom.axiom.Expression){
-				 const dataPropertySet = new Set(onto.DataProperty);
-				 const { term: exprTerm, quads: exprQuads } = classExpressionAstToN3(axiomObject.axiom.axiom.Expression, {
-						prefixes: namespaceTable,
-						isObjectProperty: (propIri) => !dataPropertySet.has(propIri),
-				 });
-
-				 for (let i = 0; i < exprQuads.length; i++) {
-						writer.addQuad(exprQuads[i]);
-				 }
-
-				 classIRI = exprTerm;
-			}
-			writer.addQuad(
-			  quad(
-				complement,
-				namedNode('http://www.w3.org/2002/07/owl#complementOf'),
-				classIRI
-			  )
-			);
-			let oclassIRI = axiomObject.axiom.IRI;
-			if(oclassIRI) oclassIRI = namedNode(oclassIRI);
-			  else if(axiomObject.axiom.Expression){
-				 const dataPropertySet = new Set(onto.DataProperty);
-				 const { term: exprTerm, quads: exprQuads } = classExpressionAstToN3(axiomObject.axiom.Expression, {
-						prefixes: namespaceTable,
-						isObjectProperty: (propIri) => !dataPropertySet.has(propIri),
-				 });
-
-				 for (let i = 0; i < exprQuads.length; i++) {
-						writer.addQuad(exprQuads[i]);
-				 }
-
-				 oclassIRI = exprTerm;
-			}
-			writer.addQuad(
-			  quad(
-				oclassIRI,
-				namedNode('http://www.w3.org/2002/07/owl#equivalentClass'),
-				complement
-			  )
-			);
-		  } else if(typeof axiomObject.axiom[1] !== "undefined" && typeof axiomObject.axiom[1].type !== "undefined" && axiomObject.axiom[1].type.indexOf("Cardinality") !== -1){
-			  let classIRI   = axiomObject.axiom[0].IRI;
-			  const part     = axiomObject.axiom[1];
-			  const n        = part.axiom[0].Number;
-			  const propIRI  = part.axiom[1].IRI;
-			  const dtypeIRI = part.axiom[2]?.IRI; // may be undefined
-			  
-			  if(classIRI) classIRI = namedNode(classIRI);
-			  else if(axiomObject.axiom[0].Expression){
-				 const dataPropertySet = new Set(onto.DataProperty);
-				 const { term: exprTerm, quads: exprQuads } = classExpressionAstToN3(axiomObject.axiom[0].Expression, {
-						prefixes: namespaceTable,
-						isObjectProperty: (propIri) => !dataPropertySet.has(propIri),
-				 });
-
-				 for (let i = 0; i < exprQuads.length; i++) {
-						writer.addQuad(exprQuads[i]);
-				 }
-
-				 classIRI = exprTerm;
-			  }
-
-			  // SubClassOf(:Class _:r)
-			  const r = blankNode();
-			  writer.addQuad(quad(classIRI, namedNode("http://www.w3.org/2000/01/rdf-schema#subClassOf"), r));
-			  writer.addQuad(quad(r, namedNode("http://www.w3.org/1999/02/22-rdf-syntax-ns#type"), namedNode("http://www.w3.org/2002/07/owl#Restriction")));
-			  writer.addQuad(quad(r, namedNode("http://www.w3.org/2002/07/owl#onProperty"), namedNode(propIRI)));
-
-			  // number literal must be xsd:nonNegativeInteger
-			  const nLit = literal(String(n), namedNode("http://www.w3.org/2001/XMLSchema#nonNegativeInteger"));
-
-			  // Map FS keywords to RDF predicates (qualified/unqualified)
-			  const predUnq = {
-				DataMinCardinality:  "http://www.w3.org/2002/07/owl#minCardinality",
-				DataMaxCardinality:  "http://www.w3.org/2002/07/owl#maxCardinality",
-				DataExactCardinality: "http://www.w3.org/2002/07/owl#cardinality",
-				ObjectMinCardinality:  "http://www.w3.org/2002/07/owl#minCardinality",
-				ObjectMaxCardinality:  "http://www.w3.org/2002/07/owl#maxCardinality",
-				ObjectExactCardinality: "http://www.w3.org/2002/07/owl#cardinality"
-			  };
-			  const predQ = {
-				DataMinCardinality:  "http://www.w3.org/2002/07/owl#minQualifiedCardinality",
-				DataMaxCardinality:  "http://www.w3.org/2002/07/owl#maxQualifiedCardinality",
-				DataExactCardinality: "http://www.w3.org/2002/07/owl#qualifiedCardinality",
-				ObjectMinCardinality:  "http://www.w3.org/2002/07/owl#minQualifiedCardinality",
-				ObjectMaxCardinality:  "http://www.w3.org/2002/07/owl#maxQualifiedCardinality",
-				ObjectExactCardinality: "http://www.w3.org/2002/07/owl#qualifiedCardinality"
-			  };
-
-			  if (dtypeIRI) {
-				// Qualified cardinality
-				writer.addQuad(quad(r, namedNode(predQ[part.type]), nLit));
-				writer.addQuad(quad(r, namedNode("http://www.w3.org/2002/07/owl#onDataRange"), namedNode(dtypeIRI)));
-			  } else {
-				// Unqualified cardinality
-				writer.addQuad(quad(r, namedNode(predUnq[part.type]), nLit));
-				// no owl:onDataRange
-			  }
-		  } else if(axiomObject.type === "EquivalentClasses" && typeof axiomObject.axiom[1] !== "undefined" && axiomObject.axiom[1].type === "ObjectUnionOf"){
-			  // left side class
-			  const left = namedNode(axiomObject.axiom[0].IRI);
-
-			  // union operands (any count)
-			  const unionPart = axiomObject.axiom[1];
-			  if (unionPart.type !== "ObjectUnionOf") {
-				throw new Error("Expected ObjectUnionOf in axiomObject.axiom[1]");
-			  }
-			  const members = unionPart.axiom.map(x => namedNode(x.IRI));
-
-			  // create a blank node for the class expression (union)
-			  const unionBNode = blankNode();
-
-			  // _:u a owl:Class ; owl:unionOf ( members... )
-			  writer.addQuad(quad(unionBNode, namedNode("http://www.w3.org/1999/02/22-rdf-syntax-ns#type"), namedNode("http://www.w3.org/2002/07/owl#Class")));
-
-			  const listTerm = rdfList(writer, members); // or: writer.list(members)
-
-			  writer.addQuad(quad(unionBNode, namedNode("http://www.w3.org/2002/07/owl#unionOf"), listTerm));
-
-			  // :C owl:equivalentClass _:u
-			  writer.addQuad(quad(left, namedNode("http://www.w3.org/2002/07/owl#equivalentClass"), unionBNode));
-
-		  } else {
-			let subType = null;
-			let classIRI = axiomObject.axiom[0].IRI;
-			  if(classIRI) subType = "IRI";
-			  else if(axiomObject.axiom[0].Expression){
-				  classIRI = axiomObject.axiom[0].Expression;
-				  subType = "Expression";
-			}
-			
-			// if (typeof axiomObject.axiom[1].IRI === "undefined") {
-			if(axiomObject.axiom[1].length > 0){
-				if(axiomObject.axiom[1].length){
-			      for (let i = 0; i < axiomObject.axiom[1].length; i++) {
-					addN3AxiomQuad({
-						  classIRI,
-						  axiomItem: axiomObject.axiom[1][i],
-						  subType,
-						  axiomType: axiomObject.type,
-						  writer,
-						  quad,
-						  namedNode,
-						  onto,
-						  namespaceTable,
-						  typeList,
-						});
-
-					
-				  }
-				} else if(axiomObject.axiom[1].Expression){
-					const dataPropertySet = new Set(onto.DataProperty);
-						const { term: exprTerm, quads: exprQuads } = classExpressionAstToN3(axiomObject.axiom[1].Expression, {
-						  prefixes: namespaceTable,
-						  isObjectProperty: (propIri) => !dataPropertySet.has(propIri), // your function
-						});
-
-						// add the supporting triples first
-						for (let i = 0; i < exprQuads.length; i++) {
-						  writer.addQuad(exprQuads[i]);
-						}
-
-						// then add the axiom triple (EquivalentClasses or SubClassOf)
-						writer.addQuad(
-						  quad(
-							namedNode(classIRI),
-							namedNode(typeList[axiomObject.type]), // e.g. OWL+"equivalentClass" or RDFS+"subClassOf"
-							exprTerm
-						  )
-						);
-				}
-			} else if (
-			  axiomObject.type === "DisjointClasses" &&
-			  Array.isArray(axiomObject.axiom) &&
-			  axiomObject.axiom.length > 2
-			) {
-			  // OWL 2 n-ary class disjointness:
-			  // [] a owl:AllDisjointClasses ; owl:members ( :A :B :C ... ) .
-			  const members = axiomObject.axiom.map(item => {
-				if (!item?.IRI) throw new Error("DisjointClasses: missing class IRI");
-				return namedNode(item.IRI);
-			  });
-			  const group = blankNode();
-			  writer.addQuad(quad(
-				group,
-				namedNode(RDF + "type"),
-				namedNode(OWL + "AllDisjointClasses")
-			  ));
-			  writer.addQuad(quad(
-				group,
-				namedNode(OWL + "members"),
-				rdfList(writer, members)
-			  ));
-			} else if (
-			  axiomObject.type === "EquivalentClasses" &&
-			  Array.isArray(axiomObject.axiom) &&
-			  axiomObject.axiom.length > 2
-			) {
-			  // OWL 2 n-ary equivalence: star of owl:equivalentClass links.
-			  // A equivalentClass B and A equivalentClass C is sufficient for A=B=C.
-			  const members = axiomObject.axiom.map(item => {
-				if (!item?.IRI) throw new Error("EquivalentClasses: missing class IRI");
-				return namedNode(item.IRI);
-			  });
-			  for (let i = 1; i < members.length; i++) {
-				writer.addQuad(quad(
-				  members[0],
-				  namedNode(OWL + "equivalentClass"),
-				  members[i]
-				));
-			  }
-			} else {
-			  addN3AxiomQuad({
-						  classIRI,
-						  axiomItem: axiomObject.axiom[1],
-						  subType,
-						  axiomType: axiomObject.type,
-						  writer,
-						  quad,
-						  namedNode,
-						  onto,
-						  namespaceTable,
-						  typeList,
-						});
-			}
-		  }
+        else if (["EquivalentClasses", "DisjointClasses", "SubClassOf"].includes(axiomObject.type)) {
+          writeClassAxiom(axiomObject.type, axiomObject.axiom);
 		} else if (axiomObject.type === "AnnotationAssertion") {
-			if(axiomObject.axiom?.[4]?.axiom) addAnnotationAssertionWithAxiomAnnotationsN3(writer, axiomObject);
+			if(axiomObject.axiom?.[4]?.axiom) addAnnotationAssertionWithAxiomAnnotationsN3(writer, axiomObject, individualTerm);
 			let annotationType = annotationPropertyTypes[axiomObject.axiom[0]?.axiomSymbol] || axiomObject.axiom[0]?.axiomSymbol;
 			let annotationValue = axiomObject.axiom[2]?.value;
 			if (annotationType && annotationValue) {
@@ -681,6 +604,7 @@ function generateN3Syntax(onto, format, nsTable, {rdf12 = false, filename} = {})
 					const dataPropertySet = new Set(onto.DataProperty);
 					const { term: exprTerm, quads: exprQuads } = classExpressionAstToN3(axiomObject.axiom[1].Expression, {
 						prefixes: namespaceTable,
+						individualTerm,
 						isObjectProperty: (propIri) => !dataPropertySet.has(propIri),
 					});
 
@@ -710,21 +634,7 @@ function generateN3Syntax(onto, format, nsTable, {rdf12 = false, filename} = {})
 				throw new Error('HasKey: properties list is empty');
 			  }
 			  
-			  let classNode;
-			  if(cls.IRI) classNode = namedNode(cls.IRI);
-			  else if(cls.Expression){
-				const dataPropertySet = new Set(onto.DataProperty);
-				const { term: exprTerm, quads: exprQuads } = classExpressionAstToN3(cls.Expression, {
-					prefixes: namespaceTable,
-					isObjectProperty: (propIri) => !dataPropertySet.has(propIri),
-				});
-
-				for (let i = 0; i < exprQuads.length; i++) {
-					writer.addQuad(exprQuads[i]);
-				}
-
-				classNode = exprTerm;
-			  }
+              const classNode = classTerm(cls);
 
 			  // Build list members
 			  const members = propsBox.axiom.map(p => {
@@ -846,28 +756,22 @@ function generateN3Syntax(onto, format, nsTable, {rdf12 = false, filename} = {})
           );
         }
 
-    } else if(axiomObject.type === "AnnotationAssertion"){
-		let classIRI = axiomObject.axiom[1]?.IRI;
-		let annotationType = annotationPropertyTypes[axiomObject.axiom[0]?.axiomSymbol] || axiomObject.axiom[0]?.axiomSymbol;
-		let annotationValue = axiomObject.axiom[2]?.value;
-		let annotationLanguage = axiomObject.axiom[3]?.language;
-
-		if (classIRI && annotationType && annotationValue != null) {
-		  const lit = annotationLanguage
-			? literal(annotationValue, annotationLanguage)
-			: literal(annotationValue);
-
-		  writer.addQuad(quad(namedNode(classIRI), namedNode(annotationType),lit));
-		}
-	}
+    } else if (axiomObject.type === "AnnotationAssertion") {
+        const [predicate, subject, value, language] = axiomObject.axiom;
+        const property = annotationPropertyTypes[predicate?.axiomSymbol] || predicate?.axiomSymbol;
+        const term = termFromValueOrIRIN3(value, language, individualTerm);
+        if (subject?.IRI && property && term) writer.addQuad(quad(namedNode(subject.IRI), namedNode(property), term));
+    }
    }
   }
 
   for (const key of Object.keys(namedIndividual)) {
     for (const clazz of Object.keys(namedIndividual[key])) {
 		  let axiomObject = namedIndividual[key][clazz];
+        if (writeAnnotatedGraphicalAxiom(axiomObject)) continue;
 		  if (axiomObject.type === "Declaration" && axiomObject.axiom.type === "NamedIndividual") {
         const classIRI = axiomObject.axiom.axiom.IRI;
+        if (!classIRI || classIRI.startsWith("_:")) continue;
         writer.addQuad(
           quad(
             namedNode(classIRI),
@@ -882,6 +786,7 @@ function generateN3Syntax(onto, format, nsTable, {rdf12 = false, filename} = {})
 			 const dataPropertySet = new Set(onto.DataProperty);
 			 const { term: exprTerm, quads: exprQuads } = classExpressionAstToN3(axiomObject.axiom[0].Expression, {
 				prefixes: namespaceTable,
+				individualTerm,
 				isObjectProperty: (propIri) => !dataPropertySet.has(propIri),
 			 });
 
@@ -896,7 +801,7 @@ function generateN3Syntax(onto, format, nsTable, {rdf12 = false, filename} = {})
 		if(typeof subject !== "undefined" && typeof object !== "undefined"){
 			writer.addQuad(
 			  quad(
-				namedNode(object),
+				individualTerm(object),
 				namedNode('http://www.w3.org/1999/02/22-rdf-syntax-ns#type'),
 				subject
 			  )
@@ -913,10 +818,10 @@ function generateN3Syntax(onto, format, nsTable, {rdf12 = false, filename} = {})
 			? literal(annotationValue, annotationLanguage)
 			: literal(annotationValue);
 
-		  writer.addQuad(quad(namedNode(classIRI), namedNode(annotationType),lit));
+		  writer.addQuad(quad(individualTerm(classIRI), namedNode(annotationType),lit));
 		}
 	  } else if (axiomObject.type === "DifferentIndividuals" && Array.isArray(axiomObject.axiom) && axiomObject.axiom.length > 2) {
-		  const individuals = axiomObject.axiom.map(x => namedNode(x.IRI));
+		  const individuals = axiomObject.axiom.map(x => individualTerm(x.IRI));
 		  const allDifferent = blankNode();
 
 		  writer.addQuad(quad(
@@ -944,9 +849,9 @@ function generateN3Syntax(onto, format, nsTable, {rdf12 = false, filename} = {})
 			let object = axiomObject.axiom[1].IRI;
 			  writer.addQuad(
 			  quad(
-				namedNode(subject),
+				individualTerm(subject),
 				namedNode(predicate),
-				namedNode(object)
+				individualTerm(object)
 			  )
 			);
 		} else {
@@ -955,9 +860,9 @@ function generateN3Syntax(onto, format, nsTable, {rdf12 = false, filename} = {})
 
 			  writer.addQuad(
 			  quad(
-				namedNode(subject),
+				individualTerm(subject),
 				namedNode(predicate),
-				namedNode(object)
+				individualTerm(object)
 			  )
 			  );
 			}
@@ -968,7 +873,7 @@ function generateN3Syntax(onto, format, nsTable, {rdf12 = false, filename} = {})
 
 
 		// Step 1: Convert to NamedNodes
-		const individuals = axiomObject.axiom.map(x => namedNode(x.IRI));
+		const individuals = axiomObject.axiom.map(x => individualTerm(x.IRI));
 
 		// Step 2: Add pairwise owl:sameAs triples
 		for (let i = 0; i < individuals.length; i++) {
@@ -998,7 +903,7 @@ function generateN3Syntax(onto, format, nsTable, {rdf12 = false, filename} = {})
 		let list = namedNode(RDF + 'nil');
 		for (let i = axiomObject.axiom.length - 1; i >= 0; i--) {
 		  const listNode = blankNode();
-		  const individualIRI = namedNode(axiomObject.axiom[i].IRI);
+		  const individualIRI = individualTerm(axiomObject.axiom[i].IRI);
 
 		  writer.addQuad(listNode, namedNode(RDF + 'first'), individualIRI);
 		  writer.addQuad(listNode, namedNode(RDF + 'rest'), list);
@@ -1015,7 +920,7 @@ function generateN3Syntax(onto, format, nsTable, {rdf12 = false, filename} = {})
 
       } else if(axiomObject.type === "DataPropertyAssertion"){
 		 const p = namedNode(axiomObject.axiom[0].IRI);
-		  const s = namedNode(axiomObject.axiom[1].IRI);
+		  const s = individualTerm(axiomObject.axiom[1].IRI);
 
 		  // value literal (typed optional)
 		  let o;
@@ -1040,7 +945,7 @@ function generateN3Syntax(onto, format, nsTable, {rdf12 = false, filename} = {})
 		  writer.addQuad(quad(ax, namedNode(OWL + "annotatedTarget"), o));
 
 		  for (const a of ann) {
-			  const obj = qualifierObject(a);
+			  const obj = qualifierObject(a, individualTerm);
 
 			  writer.addQuad(
 				quad(
@@ -1053,13 +958,14 @@ function generateN3Syntax(onto, format, nsTable, {rdf12 = false, filename} = {})
 		}
 	  } else if(axiomObject.type === "NegativeDataPropertyAssertion"){
 		    const p = namedNode(axiomObject.axiom[0].IRI);
-			const s = namedNode(axiomObject.axiom[1].IRI);
+			const s = individualTerm(axiomObject.axiom[1].IRI);
 			const value = axiomObject.axiom[2]?.value;
 			if (value === undefined) {
 				throw new Error("NegativeDataPropertyAssertion: missing literal value");
 			}
 			const dataType = axiomObject.axiom[3]?.type;
-			const o = dataType ? literal(value, namedNode(dataType)) : literal(value);
+			const language = axiomObject.axiom[3]?.language;
+			const o = language ? literal(value, language) : dataType ? literal(value, namedNode(dataType)) : literal(value);
 
 			// A negative assertion is a separate OWL node, NOT (s, p, o).
 			const neg = blankNode();
@@ -1072,14 +978,14 @@ function generateN3Syntax(onto, format, nsTable, {rdf12 = false, filename} = {})
 			const ann = axiomObject.axiom[4] && axiomObject.axiom[4].axiom;
 			if (Array.isArray(ann) && ann.length) {
 			  for (const a of ann) {
-				const obj = qualifierObject(a);
+				const obj = qualifierObject(a, individualTerm);
 				writer.addQuad(quad(neg, namedNode(a.axiomSymbol), obj));
 			  }
 			}
 	  } else if(axiomObject.type === "ObjectPropertyAssertion"){
 		  const p = namedNode(axiomObject.axiom[0].IRI);
-		  const s = namedNode(axiomObject.axiom[1].IRI);
-		  const o = namedNode(axiomObject.axiom[2].IRI);
+		  const s = individualTerm(axiomObject.axiom[1].IRI);
+		  const o = individualTerm(axiomObject.axiom[2].IRI);
 
 		  // base assertion triple
 		  writer.addQuad(quad(s, p, o));
@@ -1097,7 +1003,7 @@ function generateN3Syntax(onto, format, nsTable, {rdf12 = false, filename} = {})
 			for (const a of annBlock) {
 			  const pred = namedNode(a.axiomSymbol);
 
-			  const obj = qualifierObject(a);
+			  const obj = qualifierObject(a, individualTerm);
 
 			  writer.addQuad(quad(ax, pred, obj));
 			}
@@ -1105,12 +1011,12 @@ function generateN3Syntax(onto, format, nsTable, {rdf12 = false, filename} = {})
 		  
 		  
 		  // writer.addQuad(
-			// quad(namedNode(axiomObject.axiom[1].IRI), namedNode(axiomObject.axiom[0].IRI), namedNode(axiomObject.axiom[2].IRI))
+			// quad(individualTerm(axiomObject.axiom[1].IRI), namedNode(axiomObject.axiom[0].IRI), individualTerm(axiomObject.axiom[2].IRI))
 		  // );
 	  } else if(axiomObject.type === "NegativeObjectPropertyAssertion"){
 		  const p = namedNode(axiomObject.axiom[0].IRI);
-		  const s = namedNode(axiomObject.axiom[1].IRI);
-		  const o = namedNode(axiomObject.axiom[2].IRI);
+		  const s = individualTerm(axiomObject.axiom[1].IRI);
+		  const o = individualTerm(axiomObject.axiom[2].IRI);
 
 		  const neg = blankNode();
 
@@ -1124,7 +1030,7 @@ function generateN3Syntax(onto, format, nsTable, {rdf12 = false, filename} = {})
 		  const annBlock = axiomObject.axiom[3] && axiomObject.axiom[3].axiom;
 		  if (Array.isArray(annBlock) && annBlock.length) {
 			  for (const a of annBlock) {
-				const obj = qualifierObject(a);
+				const obj = qualifierObject(a, individualTerm);
 				writer.addQuad(quad(neg, namedNode(a.axiomSymbol), obj));
 			  }
 			}
@@ -1136,6 +1042,7 @@ function generateN3Syntax(onto, format, nsTable, {rdf12 = false, filename} = {})
 	for (const key of Object.keys(objectProperties)) {
        for (const clazz of Object.keys(objectProperties[key])) {
 		let axiomObject = objectProperties[key][clazz];
+        if (writeAnnotatedGraphicalAxiom(axiomObject)) continue;
 
 		if (axiomObject.type === "Declaration" && axiomObject.axiom.type === "ObjectProperty") {
 			const classIRI = axiomObject.axiom.axiom.IRI;
@@ -1167,6 +1074,7 @@ function generateN3Syntax(onto, format, nsTable, {rdf12 = false, filename} = {})
 					const dataPropertySet = new Set(onto.DataProperty);
 					const { term: exprTerm, quads: exprQuads } = classExpressionAstToN3(axiomObject.axiom[1].Expression, {
 						prefixes: namespaceTable,
+						individualTerm,
 						isObjectProperty: (propIri) => !dataPropertySet.has(propIri),
 					});
 
@@ -1187,205 +1095,8 @@ function generateN3Syntax(onto, format, nsTable, {rdf12 = false, filename} = {})
 					);
 				}
 			}
-		} else if (typeof axiomObject.type !== "undefined" && axiomObject.type === "SubClassOf"){
-			if(typeof axiomObject.axiom[1] !== "undefined" && axiomObject.axiom[1].type.indexOf("Cardinality") !== -1){
-				let clsIRI  = axiomObject.axiom[0].IRI;
-				const part    = axiomObject.axiom[1];           // type: ObjectMin/Max/ExactCardinality
-				const n       = part.axiom[0].Number;           // the number
-				const propIRI = part.axiom[1].IRI;              // object property
-				let classIRI = part.axiom[2]?.IRI;            // optional filler class for qualified form
-				const isInverse = part.axiom[3] === true || part.axiom[3] === "true";
-				
-				
-				if(clsIRI) clsIRI = namedNode(clsIRI);
-				else if(axiomObject.axiom[0].Expression){
-					 const dataPropertySet = new Set(onto.DataProperty);
-					 const { term: exprTerm, quads: exprQuads } = classExpressionAstToN3(axiomObject.axiom[0].Expression, {
-							prefixes: namespaceTable,
-							isObjectProperty: (propIri) => !dataPropertySet.has(propIri),
-					 });
-
-					 for (let i = 0; i < exprQuads.length; i++) {
-							writer.addQuad(exprQuads[i]);
-					 }
-
-					 clsIRI = exprTerm;
-				}
-				
-				if(classIRI) classIRI = namedNode(classIRI);
-				else if(part.axiom[2].Expression){
-					 const dataPropertySet = new Set(onto.DataProperty);
-					 const { term: exprTerm, quads: exprQuads } = classExpressionAstToN3(part.axiom[2].Expression, {
-							prefixes: namespaceTable,
-							isObjectProperty: (propIri) => !dataPropertySet.has(propIri),
-					 });
-
-					 for (let i = 0; i < exprQuads.length; i++) {
-							writer.addQuad(exprQuads[i]);
-					 }
-
-					 classIRI = exprTerm;
-				}
-
-				// _:r restriction node
-				const r = blankNode();
-
-				writer.addQuad(quad(
-				  clsIRI,
-				  namedNode("http://www.w3.org/2000/01/rdf-schema#subClassOf"),
-				  r
-				));
-
-				writer.addQuad(quad(
-				  r,
-				  namedNode("http://www.w3.org/1999/02/22-rdf-syntax-ns#type"),
-				  namedNode("http://www.w3.org/2002/07/owl#Restriction")
-				));
-
-				// Direct property by default
-				let propertyTerm = namedNode(propIRI);
-
-				if (isInverse) {
-					// Create an anonymous inverse property expression
-					const inversePropertyNode = blankNode();
-
-					writer.addQuad(quad(
-						inversePropertyNode,
-						namedNode(OWL + "inverseOf"),
-						namedNode(propIRI)
-					));
-
-					propertyTerm = inversePropertyNode;
-				}
-
-				// Attach direct or inverse property to the restriction
-				writer.addQuad(quad(
-					r,
-					namedNode(OWL + "onProperty"),
-					propertyTerm
-				));
-
-				// "n"^^xsd:nonNegativeInteger
-				const nLit = literal(
-				  String(n),
-				  namedNode("http://www.w3.org/2001/XMLSchema#nonNegativeInteger")
-				);
-
-				// predicate maps for object property cardinalities
-				const predUnq = {
-				  ObjectMinCardinality:   "http://www.w3.org/2002/07/owl#minCardinality",
-				  ObjectMaxCardinality:   "http://www.w3.org/2002/07/owl#maxCardinality",
-				  ObjectExactCardinality: "http://www.w3.org/2002/07/owl#cardinality"
-				};
-
-				const predQ = {
-				  ObjectMinCardinality:   "http://www.w3.org/2002/07/owl#minQualifiedCardinality",
-				  ObjectMaxCardinality:   "http://www.w3.org/2002/07/owl#maxQualifiedCardinality",
-				  ObjectExactCardinality: "http://www.w3.org/2002/07/owl#qualifiedCardinality"
-				};
-
-				if (classIRI) {
-				  // Qualified: add *QualifiedCardinality* and owl:onClass
-				  writer.addQuad(quad(r, namedNode(predQ[part.type]), nLit));
-				  writer.addQuad(quad(
-					r,
-					namedNode("http://www.w3.org/2002/07/owl#onClass"),
-					classIRI
-				  ));
-				} else {
-				  // Unqualified: plain cardinality, no filler
-				  writer.addQuad(quad(r, namedNode(predUnq[part.type]), nLit));
-				}
-			} else {
-			 let axiomList = { "ObjectSomeValuesFrom":'http://www.w3.org/2002/07/owl#someValuesFrom', "ObjectAllValuesFrom":'http://www.w3.org/2002/07/owl#allValuesFrom' }
-			  const r = blankNode();
- 
-			  // :A rdfs:subClassOf _:r .
-			  
-			  let classIRI = axiomObject.axiom[0]?.IRI;
-			  if(classIRI) classIRI = namedNode(classIRI);
-			  else if(axiomObject.axiom[0].Expression){
-				 const dataPropertySet = new Set(onto.DataProperty);
-				 const { term: exprTerm, quads: exprQuads } = classExpressionAstToN3(axiomObject.axiom[0].Expression, {
-						prefixes: namespaceTable,
-						isObjectProperty: (propIri) => !dataPropertySet.has(propIri),
-				 });
-
-				 for (let i = 0; i < exprQuads.length; i++) {
-						writer.addQuad(exprQuads[i]);
-				 }
-
-				 classIRI = exprTerm;
-			  }
-			  
-			  
-			  writer.addQuad(quad(
-				classIRI,
-				namedNode("http://www.w3.org/2000/01/rdf-schema#subClassOf"),
-				r
-			  ));
-
-			  // _:r a owl:Restriction .
-			  writer.addQuad(quad(r, namedNode('http://www.w3.org/1999/02/22-rdf-syntax-ns#type'), namedNode("http://www.w3.org/2002/07/owl#Restriction")));
-
-			  // figure out onProperty target
-			  // p2 shape: axiom[1].axiom[0] = { IRI: ... }
-			  // p  shape: axiom[1].axiom[0] = { type: "ObjectInverseOf", axiom: { IRI: ... } }
-			  const propPart = axiomObject.axiom[1].axiom[0];
-			  let onPropObject;
-			  if (typeof propPart.axiom !== "undefined" && propPart.axiom.type === "ObjectInverseOf") {
-				// _:pe owl:inverseOf :propRest .
-				const pe = blankNode();
-				writer.addQuad(quad(pe, namedNode("http://www.w3.org/2002/07/owl#inverseOf"), namedNode(propPart.axiom.axiom.IRI)));
-				onPropObject = pe; // owl:onProperty points to the blank node
-
-			  } else {
-				// direct property
-				onPropObject = propPart.IRI;
-				if(onPropObject) onPropObject = namedNode(onPropObject);
-				else if(propPart.Expression){
-					 const dataPropertySet = new Set(onto.DataProperty);
-					 const { term: exprTerm, quads: exprQuads } = classExpressionAstToN3(propPart.Expression, {
-							prefixes: namespaceTable,
-							isObjectProperty: (propIri) => !dataPropertySet.has(propIri),
-					 });
-
-					 for (let i = 0; i < exprQuads.length; i++) {
-							writer.addQuad(exprQuads[i]);
-					 }
-
-					 onPropObject = exprTerm;
-				  }
-			  }
-
-			  // _:r owl:onProperty X .
-			  writer.addQuad(quad(r, namedNode("http://www.w3.org/2002/07/owl#onProperty"), onPropObject));
-
-			  // _:r (some|all)ValuesFrom :B .
-			  const restrType = axiomObject.axiom[1].type; // "ObjectSomeValuesFrom" | "ObjectAllValuesFrom"
-			  
-			  let oclassIRI = axiomObject.axiom[1]?.axiom[1]?.IRI;
-			  if(oclassIRI) oclassIRI = namedNode(oclassIRI);
-			  else if(axiomObject.axiom[1].axiom[1].Expression){
-				 const dataPropertySet = new Set(onto.DataProperty);
-				 const { term: exprTerm, quads: exprQuads } = classExpressionAstToN3(axiomObject.axiom[1].axiom[1].Expression, {
-						prefixes: namespaceTable,
-						isObjectProperty: (propIri) => !dataPropertySet.has(propIri),
-				 });
-
-				 for (let i = 0; i < exprQuads.length; i++) {
-						writer.addQuad(exprQuads[i]);
-				 }
-
-				 oclassIRI = exprTerm;
-			  }
-			  
-			  writer.addQuad(quad(
-				r,
-				namedNode(axiomList[restrType]),
-				oclassIRI
-			  ));
-			}
+        } else if (axiomObject.type === "SubClassOf") {
+          writeClassAxiom(axiomObject.type, axiomObject.axiom);
 		} else if(axiomObject.type === "EquivalentObjectProperties" || axiomObject.type === "DisjointObjectProperties" || axiomObject.type === "SubObjectPropertyOf"){
 
 			let typeList = {
@@ -1498,7 +1209,7 @@ function generateN3Syntax(onto, format, nsTable, {rdf12 = false, filename} = {})
 			}
 			
 	
-			addAnnotationAssertionWithAxiomAnnotationsN3(writer, axiomObject);
+			addAnnotationAssertionWithAxiomAnnotationsN3(writer, axiomObject, individualTerm);
 
 
 			/*
@@ -1557,12 +1268,13 @@ function generateN3Syntax(onto, format, nsTable, {rdf12 = false, filename} = {})
 		// });
 
 		if (rdf12) convertLegacyQualifiers(writer, namespaceTable, true);
+        for (const write of graphicalAnnotations) write();
 		writeN3Dataset(onto, format, namespaceTable, writer, rdf12, filename);
 
 }
 
-function qualifierObject({IRI, language, type, value}) {
-  if (IRI) return namedNode(IRI);
+function qualifierObject({IRI, language, type, value}, individualTerm) {
+  if (IRI) return individualTerm(IRI);
   if (language) return literal(value, language);
   return type ? literal(value, namedNode(type)) : literal(value);
 }
@@ -1613,8 +1325,20 @@ const XSD_BUILTINS = new Set([
   "positiveInteger","negativeInteger",
   "long","int","short","byte",
   "unsignedLong","unsignedInt","unsignedShort","unsignedByte",
-  "double","boolean","dateTime","date","time","token",
+  "double","boolean","dateTime","dateTimeStamp","date","time","token",
+  "NCName","NMTOKEN","Name","anyURI","base64Binary","hexBinary","language","normalizedString",
 ]);
+const datatypePrefixes = {xsd:XSD, rdf:RDF, rdfs:RDFS, owl:OWL};
+const shortDatatypeNamespaces = new Map([
+  ["Literal",RDFS], ["XMLLiteral",RDF], ["PlainLiteral",RDF], ["langString",RDF],
+  ["real",OWL], ["rational",OWL],
+]);
+
+function shortDatatypeIri(name) {
+  if (XSD_BUILTINS.has(name)) return XSD + name;
+  const namespace = shortDatatypeNamespaces.get(name);
+  return namespace ? namespace + name : null;
+}
 
 function dataRangeAstToN3(ast, prefixes = {}) {
   const quads = [];
@@ -1778,9 +1502,8 @@ function iriAstToNamedNode(iriAst, prefixes = {}, opts = {}) {
     const name = String(v);
 
     // Only map builtin datatype names when we are in a datatype/data-range context
-    if (preferXsdBuiltins && XSD_BUILTINS.has(name)) {
-      return namedNode(XSD + name); // <-- xsd:integer etc.
-    }
+    const builtin = preferXsdBuiltins && shortDatatypeIri(name);
+    if (builtin) return namedNode(builtin);
 
     if (/^[a-z][a-z0-9+.-]*:/.test(name)) return namedNode(name);
     if (prefixes.base) return namedNode(prefixes.base + name);
@@ -1792,7 +1515,8 @@ function iriAstToNamedNode(iriAst, prefixes = {}, opts = {}) {
     const name = v.name;
     const pref = v.prefix;
 
-    if (prefixes[pref]) return namedNode(prefixes[pref] + name);
+    const namespace = prefixes[pref] || (preferXsdBuiltins && datatypePrefixes[pref]);
+    if (namespace) return namedNode(namespace + name);
     if (/^https?:\/\//.test(pref) || pref.includes("#") || pref.endsWith("/")) return namedNode(pref + name);
     return namedNode(pref + ":" + name);
   }
@@ -1811,6 +1535,16 @@ function datatypeToTerm(dtAst, prefixes) {
   if (dtAst.type === "IRI") return iriAsDatatypeTerm(dtAst.value, prefixes);
    // return getTypeExpression(dtAst.value)
   throw new Error("Unknown datatype.type: " + dtAst.type);
+}
+
+function numericHasValueLiteral(value) {
+  const name = value?.individualType === "IRI" ? value.individual : null;
+  if (name?.IRItype !== "simpleIRI" || typeof name.value !== "string") return null;
+  const lexical = name.value;
+  if (/^\d+$/.test(lexical)) return {type:"integer", value:lexical};
+  if (/^\d+\.\d+$/.test(lexical)) return {type:"decimal", value:lexical};
+  if (/^(?:\d+\.)?\d+e[+-]?\d+f$/i.test(lexical)) return {type:"float", value:lexical};
+  return null;
 }
 
 function literalToTerm(litAst, prefixes) {
@@ -1863,7 +1597,7 @@ function literalListToDataOneOf(list, prefixes, quads) {
  * @param {(propertyIri: string) => boolean} options.isObjectProperty - REQUIRED
  * @returns {{ term: any, quads: any[] }}
  */
-function classExpressionAstToN3(ast, { prefixes = {}, isObjectProperty } = {}) {
+function classExpressionAstToN3(ast, { prefixes = {}, isObjectProperty, individualTerm = blankNodeFromAstBlank } = {}) {
   if (typeof isObjectProperty !== "function") {
     throw new Error("classExpressionAstToN3: options.isObjectProperty(propertyIri) is required");
   }
@@ -1956,7 +1690,7 @@ function classExpressionAstToN3(ast, { prefixes = {}, isObjectProperty } = {}) {
 
   function individualToTerm(ind) {
     if (ind.individualType === "IRI") return iriAstToNamedNode(ind.individual, prefixes);
-    if (ind.individualType === "blank") return blankNodeFromAstBlank(ind.individual);
+    if (ind.individualType === "blank") return individualTerm(ind.individual);
     throw new Error("Unknown individualType: " + ind.individualType);
   }
 
@@ -2046,7 +1780,10 @@ function classExpressionAstToN3(ast, { prefixes = {}, isObjectProperty } = {}) {
       if (v && typeof v === "object" && v.individualType) return individualToTerm(v);
       throw new Error("ObjectProperty hasValue expects an individual, got: " + JSON.stringify(v));
     } else {
-      if (v && typeof v === "object" && v.type) return literalToTerm(v, prefixes);
+      // The Manchester parser can read a bare number as a simple individual
+      // name. Resolve it as a numeric literal only for a data property.
+      const literalAst = v?.type ? v : numericHasValueLiteral(v);
+      if (literalAst) return literalToTerm(literalAst, prefixes);
       throw new Error("DataProperty hasValue expects a literal, got: " + JSON.stringify(v));
     }
   }
@@ -2166,68 +1903,6 @@ function isObjectProperty(property){
 }
 
 
-function addN3AxiomQuad({
-  classIRI,
-  axiomItem,          // e.g. axiomObject.axiom[1][i]
-  subType,            // "IRI" | "Expression"
-  axiomType,          // axiomObject.type
-  writer,
-  quad,
-  namedNode,
-  onto,
-  namespaceTable,
-  typeList,
-}) {
-  const dataPropertySet = new Set(onto.DataProperty);
-
-  const addExprSupportAndGetTerm = (expression) => {
-    const { term, quads } = classExpressionAstToN3(expression, {
-      prefixes: namespaceTable,
-      isObjectProperty: (propIri) => !dataPropertySet.has(propIri),
-    });
-
-    for (let j = 0; j < quads.length; j++) writer.addQuad(quads[j]);
-    return term;
-  };
-
-  const predicate = namedNode(typeList[axiomType]);
-
-  // IRI → IRI
-  if (axiomItem.IRI && subType === "IRI") {
-    writer.addQuad(
-      quad(namedNode(classIRI), predicate, namedNode(axiomItem.IRI))
-    );
-    return;
-  }
-
-  // Expression → IRI
-  if (axiomItem.IRI && subType === "Expression") {
-    const subjTerm = addExprSupportAndGetTerm(classIRI);
-    writer.addQuad(
-      quad(subjTerm, predicate, namedNode(axiomItem.IRI))
-    );
-    return;
-  }
-
-  // IRI → Expression
-  if (axiomItem.Expression && subType === "IRI") {
-    const objTerm = addExprSupportAndGetTerm(axiomItem.Expression);
-    writer.addQuad(
-      quad(namedNode(classIRI), predicate, objTerm)
-    );
-    return;
-  }
-
-  // Expression → Expression
-  if (axiomItem.Expression && subType === "Expression") {
-    const subjTerm = addExprSupportAndGetTerm(classIRI);
-    const objTerm = addExprSupportAndGetTerm(axiomItem.Expression);
-    writer.addQuad(
-      quad(subjTerm, predicate, objTerm)
-    );
-  }
-}
-
 const NS = {
   rdf:  "http://www.w3.org/1999/02/22-rdf-syntax-ns#",
   rdfs: "http://www.w3.org/2000/01/rdf-schema#",
@@ -2276,11 +1951,11 @@ function predFromAxiomSymbolN3(axiomSymbol) {
   return nn(axiomSymbol); // assume absolute IRI
 }
 
-function termFromValueOrIRIN3(objNode, langNode) {
+function termFromValueOrIRIN3(objNode, langNode, resourceTerm) {
   if (!objNode) return null;
 
   if (typeof objNode.IRI !== "undefined") {
-    return nn(objNode.IRI);
+    return resourceTerm(objNode.IRI);
   }
 
   if (typeof objNode.value !== "undefined") {
@@ -2306,12 +1981,12 @@ function addQuad(target, s, p, o) {
 }
 
 // ---- main: AnnotationAssertion with optional axiom annotations (N3.js) ----
-export function addAnnotationAssertionWithAxiomAnnotationsN3(target, ax) {
+export function addAnnotationAssertionWithAxiomAnnotationsN3(target, ax, resourceTerm = nn) {
   if (typeof ax?.axiom?.[1]?.IRI === "undefined") return;
 
-  const subj = nn(ax.axiom[1].IRI);
+  const subj = resourceTerm(ax.axiom[1].IRI);
   const pred = predFromAxiomSymbolN3(ax.axiom[0]?.axiomSymbol);
-  const objTerm = termFromValueOrIRIN3(ax.axiom[2], ax.axiom[3]);
+  const objTerm = termFromValueOrIRIN3(ax.axiom[2], ax.axiom[3], resourceTerm);
   if (!subj || !pred || !objTerm) return;
 
   // 1) base triple
@@ -2331,7 +2006,8 @@ export function addAnnotationAssertionWithAxiomAnnotationsN3(target, ax) {
       const annPred = predFromAxiomSymbolN3(ann?.axiomSymbol);
       const annObj = termFromValueOrIRIN3(
         ann?.axiom,
-        ann?.language ? { language: ann.language } : null
+        ann?.language ? { language: ann.language } : null,
+        resourceTerm
       );
 
       if (annPred && annObj) {
@@ -2343,4 +2019,4 @@ export function addAnnotationAssertionWithAxiomAnnotationsN3(target, ax) {
 
 
 
-export { generateN3Syntax, FACET_MAP, iriAstToNamedNode, datatypeToTerm }
+export { generateN3Syntax, FACET_MAP, iriAstToNamedNode, datatypeToTerm, numericHasValueLiteral }

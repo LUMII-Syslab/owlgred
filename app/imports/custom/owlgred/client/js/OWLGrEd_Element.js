@@ -172,25 +172,28 @@ class OWLGrEd_Element{
             var res = { fulltext: c, _id: c };
             if (c.subCompartments) {
                 if (c.subCompartments[compartment_name]) {
-                    if (c.subCompartments[compartment_name][compartment_name]) {
+                    const root = c.subCompartments[compartment_name];
+                    const cells = root[compartment_name] ??
+                      (['Annotation','AnnotationInv'].includes(compartment_name) ? root : null);
+                    if (cells) {
                         // Handle case when subcompartment_name_list is not provided
                         if (!subcompartment_name_list || subcompartment_name_list.length === 0) {
                             // Use all available subcompartments with title = name
-                            for (var sc_name in c.subCompartments[compartment_name][compartment_name]) {
-                                if (c.subCompartments[compartment_name][compartment_name].hasOwnProperty(sc_name)) {
-                                    res[sc_name] = c.subCompartments[compartment_name][compartment_name][sc_name]["input"];
+                            for (var sc_name in cells) {
+                                if (cells.hasOwnProperty(sc_name)) {
+                                    res[sc_name] = cells[sc_name]["input"];
                                 }
                             }
                         } else {
                             // Original handling with subcompartment_name_list
                             _.each(subcompartment_name_list, function(sc_name) {
-                                if (c.subCompartments[compartment_name][compartment_name][sc_name.name]) {
+                                if (cells[sc_name.name]) {
                                     var transformer = function(v) { return v };
                                     if (sc_name["transformer"]) {
                                         transformer = sc_name["transformer"];
                                     };
                                     res[sc_name.title] = transformer(
-                                        c.subCompartments[compartment_name][compartment_name][sc_name.name]["input"]
+                                        cells[sc_name.name]["input"]
                                     );
                                 }
                             });
@@ -384,7 +387,7 @@ class OWLGrEd_Element{
   }
   // adds comparment with subcompartments
   // string, [{name: string, value:string, transformer: function}]
-  async addCompartmentSubCompartments2(compartment_name, subcompartment_value_list) {
+  async addCompartmentSubCompartments2(compartment_name, subcompartment_value_list, submit = null) {
     var ct =  await CompartmentTypes.findOneAsync({name: compartment_name, elementTypeId: this.obj["elementTypeId"]});
 		if (ct) {
 		let prefix = ct["prefix"] || "";
@@ -411,8 +414,10 @@ class OWLGrEd_Element{
                   styleId: ct.styles[0]["id"],
                 },
               };
-      c_to_create["compartment"]["subCompartments"][compartment_name] = {};
-      c_to_create["compartment"]["subCompartments"][compartment_name][compartment_name] = {};
+      const root = c_to_create.compartment.subCompartments[compartment_name] = {};
+      const definitions = ct.subCompartmentTypes || [];
+      const wrapper = definitions[0]?.subCompartmentTypes?.length ? definitions[0] : null;
+      const cells = wrapper ? root[compartment_name] = {} : root;
 
       if (ct.inputType.type === "custom") {
       // if (ct.inputType.type === "custom" && ct.inputType.templateName === "multiField") {
@@ -425,11 +430,11 @@ class OWLGrEd_Element{
            }
 		  }
 
-      var sorted_sub_compart_types = _.sortBy(ct["subCompartmentTypes"][0]["subCompartmentTypes"], function(sct) {return sct.index} );
+      var sorted_sub_compart_types = _.sortBy(wrapper?.subCompartmentTypes ?? definitions, function(sct) {return sct.index} );
       var value_array = [];
 
       _.each(sorted_sub_compart_types, function(sub_c) {
-         c_to_create["compartment"]["subCompartments"][compartment_name][compartment_name][sub_c.name] = {};
+         cells[sub_c.name] = {};
         var sc_value = "";
         // var sc = _.find(subcompartment_value_list, function(s) {return s.name === sub_c.name});
         const sc = _.find(subcompartment_value_list, s => s.name === sub_c.name);
@@ -439,7 +444,7 @@ class OWLGrEd_Element{
 		  if (sc.subCompartments && Array.isArray(sc.subCompartments)) {
 			// Nested subCompartments case (like "Keys")
 			const nested_sorted = _.sortBy(sub_c.subCompartmentTypes, sct => sct.index);
-			c_to_create.compartment.subCompartments[compartment_name][compartment_name][sub_c.name] = {};
+			cells[sub_c.name] = {};
 
 			const value_parts = [];
 
@@ -456,7 +461,7 @@ class OWLGrEd_Element{
 
 				const built = Dialog.buildCompartmentValue(nested_sub, transformer(nested_value.value), mapped_value);
 
-				c_to_create.compartment.subCompartments[compartment_name][compartment_name][sub_c.name][nested_sub.name] = {
+				cells[sub_c.name][nested_sub.name] = {
 				  input: transformer(nested_value.value),
 				  value: built
 				};
@@ -471,12 +476,14 @@ class OWLGrEd_Element{
 			if (value_parts.length) {
 			  value_parts.pop();
 			  const joined = value_parts.join("");
-			  c_to_create.compartment.subCompartments[compartment_name][compartment_name][sub_c.name]["value"] = joined;
-			  c_to_create.compartment.subCompartments[compartment_name][compartment_name][sub_c.name]["input"] = joined;
+			  cells[sub_c.name]["value"] = joined;
+			  cells[sub_c.name]["input"] = joined;
 			  value_array.push(joined);
 			  value_array.push(ct.concatStyle);
 			}
 
+          } else if (compartment_name==='Attributes' && sc.name==='Type' && sc.value==='') {
+            cells[sub_c.name] = {input:'',value:''};
 		  } else if (sc.name && sc.value) {
 			// Flat subCompartment (existing behavior)
 			const transformer = sc.transformer || (v => v);
@@ -488,7 +495,7 @@ class OWLGrEd_Element{
 			if (typeof sc.input !== "undefined") mapped_value = sc.input;
 
 			const sc_value = Dialog.buildCompartmentValue(sub_c, transformer(sc.value), mapped_value);
-			c_to_create.compartment.subCompartments[compartment_name][compartment_name][sub_c.name] = {
+			cells[sub_c.name] = {
 			  input: transformer(sc.value),
 			  value: sc_value
 			};
@@ -501,8 +508,8 @@ class OWLGrEd_Element{
 		} else {
           // THIS probably doesn't work
           sc_value = Dialog.buildCompartmentValue(sub_c);
-          c_to_create["compartment"]["subCompartments"][compartment_name][compartment_name][sub_c.name]["input"] = sc_value;
-          c_to_create["compartment"]["subCompartments"][compartment_name][compartment_name][sub_c.name]["value"] = sc_value;
+          cells[sub_c.name]["input"] = sc_value;
+          cells[sub_c.name]["value"] = sc_value;
         };
 
         if (sc_value) {
@@ -519,7 +526,8 @@ class OWLGrEd_Element{
 	  if(!c_to_create["compartment"]["value"].endsWith(sufix)) c_to_create["compartment"]["value"] = c_to_create["compartment"]["value"] + sufix;
 	  // c_to_create["compartment"]["value"] = prefix + value_array.join("") + sufix;
 
-	  await Utilities.callMeteorMethodAsync("insertCompartment", c_to_create);
+      if (submit) return submit(c_to_create.compartment);
+      await Utilities.callMeteorMethodAsync("insertCompartment", c_to_create);
     };
   }
 

@@ -230,28 +230,6 @@ const separatorLine = columnWidths
 	return valuesByRowId;
 }
 
-function buildIndividualDisplayParts2(row, columns, displayAttributeId) {
-	const iri = getCellValue(row, "IRI");
-
-	const selectedColumn = displayAttributeId
-		? columns.find(col => col.id === displayAttributeId)
-		: null;
-
-	const selectedValue = displayAttributeId
-		? getCellValue(row, displayAttributeId)
-		: "";
-
-	const mainValue = selectedColumn && selectedValue
-		? `${selectedValue}(${iri})`
-		: iri;
-
-	const restColumns = columns.filter(col => col.id !== "IRI" && col.id !== displayAttributeId);
-
-	const restValues = restColumns.map(col => getCellValue(row, col.id) || "");
-
-	return [mainValue, ...restValues];
-}
-
 function buildIndividualDisplayHeaders(columns, displayAttributeId) {
 	const selectedColumn = displayAttributeId
 		? columns.find(col => col.id === displayAttributeId)
@@ -266,92 +244,6 @@ function buildIndividualDisplayHeaders(columns, displayAttributeId) {
 		.map(col => col.name || col.id);
 
 	return [firstHeader, ...restHeaders];
-}
-
-function buildIndividualDisplayTable(rows, columns, displayAttributeId) {
-	const headers = buildIndividualDisplayHeaders(columns, displayAttributeId);
-
-	const rowParts = rows.map(row => ({
-		rowId: row.rowId,
-		parts: buildIndividualDisplayParts(row, columns, displayAttributeId)
-	}));
-
-	const columnWidths = headers.map(header => header.length);
-
-	rowParts.forEach(row => {
-		row.parts.forEach((part, index) => {
-			columnWidths[index] = Math.max(columnWidths[index] || 0, part.length);
-		});
-	});
-
-	const headerLine = headers
-		.map((header, index) => header.padEnd(columnWidths[index], " "))
-		.join(" | ");
-
-	const separatorLine = columnWidths
-		.map(width => "_".repeat(width))
-		.join("_|_");
-
-	const valuesByRowId = {};
-
-	rowParts.forEach(row => {
-		const rowLine = row.parts
-			.map((part, index) => part.padEnd(columnWidths[index], " "))
-			.join(" | ");
-
-		valuesByRowId[row.rowId] = `${headerLine}\n${separatorLine}\n${rowLine}`;
-	});
-
-	return valuesByRowId;
-}
-
-
-function buildIndividualDisplayValues(rows, columns, displayAttributeId) {
-	const rowParts = rows.map(row => ({
-		rowId: row.rowId,
-		parts: buildIndividualDisplayParts(row, columns, displayAttributeId)
-	}));
-
-	const columnWidths = [];
-
-	rowParts.forEach(row => {
-		row.parts.forEach((part, index) => {
-			columnWidths[index] = Math.max(columnWidths[index] || 0, part.length);
-		});
-	});
-
-	const valuesByRowId = {};
-
-	rowParts.forEach(row => {
-		valuesByRowId[row.rowId] = row.parts
-			.map((part, index) => part.padEnd(columnWidths[index], " "))
-			.join(" | ");
-	});
-
-	return valuesByRowId;
-}
-
-function buildIndividualDisplayValue(row, columns, displayAttributeId) {
-	const iri = getCellValue(row, "IRI");
-
-	const selectedColumn = displayAttributeId
-		? columns.find(col => col.id === displayAttributeId)
-		: null;
-
-	const selectedValue = displayAttributeId
-		? getCellValue(row, displayAttributeId)
-		: "";
-
-	const mainValue = selectedColumn && selectedValue
-		? `${selectedValue}(${iri})`
-		: iri;
-
-	const restValues = columns
-		.filter(col => col.id !== "IRI" && col.id !== displayAttributeId)
-		.map(col => getCellValue(row, col.id))
-		.filter(value => value !== "");
-
-	return [mainValue, ...restValues].join("|");
 }
 
 Interpreter.customMethods({
@@ -561,8 +453,6 @@ Template.ManageIndividualList.events({
 		   await Utilities.callMeteorMethodAsync("removeCompartment", list);
 			
 		}
-		// const visibleValuesByRowId = buildIndividualDisplayValues(rows, columns, displayAttributeId);
-		// const visibleValuesByRowId = buildIndividualDisplayTable(rows, columns, displayAttributeId);
 		
 		const visibleValuesByRowId = buildIndividualDisplayTableValues(rows, columns);
 		

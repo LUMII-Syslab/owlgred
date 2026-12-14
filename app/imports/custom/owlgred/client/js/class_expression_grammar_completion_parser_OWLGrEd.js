@@ -296,10 +296,10 @@ const { Elements, ElementTypes, Diagrams } = require("/imports/db/platform/colle
         peg$c208 = { type: "literal", value: "\\\\", description: "\"\\\\\\\\\"" },
         peg$c209 = "\\\"",
         peg$c210 = { type: "literal", value: "\\\"", description: "\"\\\\\\\"\"" },
-        peg$c211 = /^[\x01-!#-[\]-\xFF]/,
-        peg$c212 = { type: "class", value: "[\\u0001-\\u0021\\u0023-\\u005B\\u005D-\\u00FF]", description: "[\\u0001-\\u0021\\u0023-\\u005B\\u005D-\\u00FF]" },
-        peg$c213 = /^[A-Za-z\-]/,
-        peg$c214 = { type: "class", value: "[A-Za-z\\-]", description: "[A-Za-z\\-]" },
+        peg$c211 = /^[\x01-!#-[\]-\uFFFF]/,
+        peg$c212 = { type: "class", value: "[\\u0001-\\u0021\\u0023-\\u005B\\u005D-\\uFFFF]", description: "[\\u0001-\\u0021\\u0023-\\u005B\\u005D-\\uFFFF]" },
+        peg$c213 = /^[A-Za-z0-9\-]/,
+        peg$c214 = { type: "class", value: "[A-Za-z0-9\\-]", description: "[A-Za-z0-9\\-]" },
         peg$c215 = async function(iri) { return iri; },
         peg$c216 = async function(v) { return { IRItype: "fullIRI", value: v }; },
         peg$c217 = async function(v) { return { IRItype: "abbreviatedIRI", value: v }; },
@@ -2053,18 +2053,18 @@ const { Elements, ElementTypes, Diagrams } = require("/imports/db/platform/colle
       }
 
       s0 = peg$currPos;
-      s1 = await peg$parseIndividualIRI();
+      s1 = await peg$parseBlankNode();
       if (s1 !== peg$FAILED) {
         peg$savedPos = s0;
-        s1 = await peg$c62(s1);
+        s1 = await peg$c63(s1);
       }
       s0 = s1;
       if (s0 === peg$FAILED) {
         s0 = peg$currPos;
-        s1 = await peg$parseBlankNode();
+        s1 = await peg$parseIndividualIRI();
         if (s1 !== peg$FAILED) {
           peg$savedPos = s0;
-          s1 = await peg$c63(s1);
+          s1 = await peg$c62(s1);
         }
         s0 = s1;
       }

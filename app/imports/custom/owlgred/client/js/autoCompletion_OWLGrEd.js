@@ -370,14 +370,6 @@ async function updateInputValue(input, prefix, suggestion) {
 	}
 }
 
-function isURI(text) {
-  if(text.indexOf("://") !== -1)
-    return 3;
-  else
-    if(text.indexOf(":") !== -1) return 4;
-  return 0;
-};
-
 const runCompletionNew = async function (text, fullText, cursorPosition, symbolTable){
 
 		const act_elem = Session.get("activeElement");
@@ -550,16 +542,6 @@ function removeMessage(){
 	if(m !== null) m.parentNode.removeChild(m);
 }
 
-function findClassInAbstractQueryTable(elemId, abstractQueryTable){
-	var clazz;
-	if(abstractQueryTable["identification"]["_id"] == elemId) clazz = abstractQueryTable;
-	else{
-		for(let child in abstractQueryTable["children"]){
-			if(typeof abstractQueryTable["children"][child] !== "function") clazz = findClassInAbstractQueryTable(elemId, abstractQueryTable["children"][child])
-		}
-	}
-	return clazz;
-}
 
 export {
   autoCompletionExpression,

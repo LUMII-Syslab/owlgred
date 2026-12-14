@@ -235,10 +235,10 @@
         peg$c149 = { type: "literal", value: "\\\\", description: "\"\\\\\\\\\"" },
         peg$c150 = "\\\"",
         peg$c151 = { type: "literal", value: "\\\"", description: "\"\\\\\\\"\"" },
-        peg$c152 = /^[\x01-!#-[\]-\xFF]/,
-        peg$c153 = { type: "class", value: "[\\u0001-\\u0021\\u0023-\\u005B\\u005D-\\u00FF]", description: "[\\u0001-\\u0021\\u0023-\\u005B\\u005D-\\u00FF]" },
-        peg$c154 = /^[A-Za-z\-]/,
-        peg$c155 = { type: "class", value: "[A-Za-z\\-]", description: "[A-Za-z\\-]" },
+        peg$c152 = /^[\x01-!#-[\]-\uFFFF]/,
+        peg$c153 = { type: "class", value: "[\\u0001-\\u0021\\u0023-\\u005B\\u005D-\\uFFFF]", description: "[\\u0001-\\u0021\\u0023-\\u005B\\u005D-\\uFFFF]" },
+        peg$c154 = /^[A-Za-z0-9\-]/,
+        peg$c155 = { type: "class", value: "[A-Za-z0-9\\-]", description: "[A-Za-z0-9\\-]" },
         peg$c156 = function(v) { return { IRItype: "fullIRI", value: v }; },
         peg$c157 = function(v) { return { IRItype: "abbreviatedIRI", value: v }; },
         peg$c158 = function(v) { return { IRItype: "fullNamespaceIRI", value: v }; },
@@ -1729,18 +1729,18 @@
       }
 
       s0 = peg$currPos;
-      s1 =  peg$parseIRI();
+      s1 =  peg$parseBlankNode();
       if (s1 !== peg$FAILED) {
         peg$savedPos = s0;
-        s1 =  peg$c64(s1);
+        s1 =  peg$c65(s1);
       }
       s0 = s1;
       if (s0 === peg$FAILED) {
         s0 = peg$currPos;
-        s1 =  peg$parseBlankNode();
+        s1 =  peg$parseIRI();
         if (s1 !== peg$FAILED) {
           peg$savedPos = s0;
-          s1 =  peg$c65(s1);
+          s1 =  peg$c64(s1);
         }
         s0 = s1;
       }

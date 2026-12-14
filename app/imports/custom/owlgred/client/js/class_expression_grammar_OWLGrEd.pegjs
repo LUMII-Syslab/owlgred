@@ -162,10 +162,10 @@ IndividualList
     }
 
 Individual
-  = iri:IRI
-    { return { individualType: "IRI", individual: iri }; }
-  / bn:BlankNode
+  = bn:BlankNode
     { return { individualType: "blank", individual: bn }; }
+  / iri:IRI
+    { return { individualType: "IRI", individual: iri }; }
 
 /* =========================
    UNKNOWN EXPRESSION (for some/only targets)
@@ -359,18 +359,17 @@ QuotedStringInner
   / "\\\""
 
 QUOTED_STRING_CHARS
-  = [\u0001-\u0021\u0023-\u005B\u005D-\u00FF]
+  = [\u0001-\u0021\u0023-\u005B\u005D-\uFFFF]
 
 /* =========================
-   LANGUAGE TAG (your langTagChars*)
-   langTagChars = [A-Z] / [a-z] / '-'
+   LANGUAGE TAG
 ========================= */
 
 LanguageTag
   = $(LANG_TAG_CHARS*)
 
 LANG_TAG_CHARS
-  = [A-Za-z\-]
+  = [A-Za-z0-9\-]
 
 /* =========================
    IRI (your IRI forms)
