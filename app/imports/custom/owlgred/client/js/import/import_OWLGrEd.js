@@ -1,19 +1,35 @@
-import { Interpreter } from '../../../../client/lib/interpreter'
+import { HAS_KEY } from '../shared/classKeys_OWLGrEd.js';
+import { PROPERTY_CHAIN_AXIOM } from '../shared/propertyChains_OWLGrEd.js';
+import { INVERSE_OF, projectPropertyDisjointness, projectPropertyEquivalence } from '../shared/propertyDisjointness_OWLGrEd.js';
+import { Interpreter } from '../../../../../client/lib/interpreter'
 
-import { Elements, ElementTypes, Projects } from '/imports/db/platform/collections'
-import { Create_New_OWLGrEd_Element } from './OWLGrEd_Element.js';
-import { readExistingDiagram } from './readExistingDiagram_OWLGrEd.js';
-import {syncOntology, formatSyncReport, reviewSyncChanges} from './syncOntology_OWLGrEd.js';
-import {visualizeOntologySync} from './visualizeOntologySync_OWLGrEd.js';
+import { CompartmentTypes, Elements, ElementTypes, Projects } from '/imports/db/platform/collections'
+import { Create_New_OWLGrEd_Element } from '../shared/OWLGrEd_Element.js';
+import { readExistingDiagram } from '../sync/readExistingDiagram_OWLGrEd.js';
+import {syncOntology, reviewSyncChanges, projectAttributeMultiplicities, normalizeClassExpression,
+  projectAnonymousDisjointUnions, graphicalInverseRestrictions, hasSyncReviewAction,
+  syncReviewFilterMetadata} from '../sync/syncOntology_OWLGrEd.js';
+import {visualizeOntologySync} from '../sync/visualizeOntologySync_OWLGrEd.js';
+import {buildSyncReport} from '../sync/syncReport_OWLGrEd.js';
 import { DataFactory, Writer, Parser, Store } from 'n3';
+import { functionalSyntaxToRdf } from './import_FunctionalSyntax_OWLGrEd.js';
+import { reifiedStatements, legacyAxiomStatements, isPropertyAssertion,
+  propertyCardinality, restoreRdfTerm, isBuiltInDatatype } from '../shared/qualifiersRdf12_OWLGrEd.js';
+import { annotationPropertyEndpointName } from '../shared/annotationPropertyEndpoints_OWLGrEd.js';
+import { buildImportAxiomInventory, importAxiomInventoryOptions, printImportAxiomInventory,
+  sourceQuadKey } from './importAxiomInventory_OWLGrEd.js';
+import { buildSyncAxiomInventory, shouldSaveSyncAxiomInventory,
+  syncAxiomInventorySnapshot } from '../sync/syncAxiomInventory_OWLGrEd.js';
 const { namedNode, literal, quad, blankNode } = DataFactory;
 
 const RDF  = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#';
 const RDFS = 'http://www.w3.org/2000/01/rdf-schema#';
 const OWL  = 'http://www.w3.org/2002/07/owl#';
 const XSD  = 'http://www.w3.org/2001/XMLSchema#';
+const SKOS = 'http://www.w3.org/2004/02/skos/core#';
+const skosObjectProperties = new Set(['member', 'broader', 'exactMatch'].map(name => SKOS + name));
 
-const delay = ms => new Promise(res => setTimeout(res, ms));
+// const delay = ms => new Promise(res => setTimeout(res, ms));
 
 Interpreter.customMethods({
 
@@ -29,71 +45,203 @@ Interpreter.customMethods({
   },
 });
 
-async function loadOntololgyN3OWLGrEd(ontologyText, ontologyName, syncParameters = {}){
-	let ontology = saveOntologyN3(ontologyText);
-	let existingDiagram = await readExistingDiagram();
-	console.log("ooooooooooN", existingDiagram)
-	let importSettings = await getImportParameters();
-	
-	const syncResult = syncOntology(existingDiagram, ontology, syncParameters, importSettings);
-	const reviewedResult = reviewSyncChanges(syncResult);
-
-	console.log("ccccccc", syncResult, reviewedResult, formatSyncReport(reviewedResult));
-	
-	// const plan = await visualizeOntologySync(
-	  // reviewedResult.ontology,
-	  // importSettings
-	// );
-	
-	const result = await visualizeOntologySync(
-	  reviewedResult.ontology,
-	  importSettings,
-	  { execute: true }
-	);
-
-	// console.log("Graphical changes:", plan);
-	
-	// await visualizeOntology(ontology, importSettings);
+function currentUploadContext() {
+  return {
+    diagramId: Session.get('activeDiagram'),
+    projectId: Session.get('activeProject'),
+    versionId: Session.get('versionId')
+  };
 }
 
-async function loadOntololgyRDFLibOWLGrEd(ontologyText, ontologyName, syncParameters = {}) {
-	const ontology = await saveOntologyRDFlib(ontologyText);
-	let existingDiagram = await readExistingDiagram();
-	console.log("ooooooooooR", existingDiagram)
-	let importSettings = await getImportParameters();
-	await visualizeOntology(ontology, importSettings);
+// Preserve geometry, compartment contents, and operation identity in the
+// confirmation check. Array order can matter to an axiom or a line route.
+function syncReviewSnapshot(proposal, settings) {
+  return JSON.stringify([proposal.changes,proposal.ontology._graphics,proposal._syncContext,
+    proposal.parameters,settings],(_key,value)=>{
+    if (value instanceof Set) return [...value].sort();
+    if (value instanceof Map) return [...value.entries()].sort(([a],[b])=>String(a).localeCompare(String(b)));
+    return value && typeof value==='object' && !Array.isArray(value)
+      ? Object.fromEntries(Object.keys(value).sort().map(key=>[key,value[key]])) : value;
+  });
 }
 
-async function loadOntololgyFromProjectN3OWLGrEd(ontologyText, ontologyName){
-	let ontology = saveOntologyN3(ontologyText);
-	console.log("loadOntololgyFromProjectN3OWLGrEd", ontology)
-	let importSettings = await getImportParameters();
-	ontology = await createOntologyStructure(ontology, importSettings);
-	
-	await Meteor.callAsync("importOntologyOWLGrEd", {projectId: Session.get("activeProject"), versionId: Session.get("versionId")}, ontology, ontologyName, importSettings);
-	// await visualizeOntology(ontology);
+async function syncUploadedOntology(parse, ontologyName, syncParameters, context, reviewChanges) {
+  if (!context.diagramId) return;
+  const sameContext = () => Object.entries(currentUploadContext()).every(([key, value]) => context[key] === value);
+  if (!sameContext()) throw new Error('The active diagram, project or version changed during the upload.');
+  const ontology = projectAnonymousDisjointUnions(await parse());
+  const readPlan = async () => {
+    const [diagram,settings] = await Promise.all([
+      readExistingDiagram(context),
+      getImportParameters(context.projectId)
+    ]);
+    if (!sameContext()) throw new Error('The active diagram, project or version changed during synchronization.');
+    return {proposal:syncOntology(diagram,ontology,syncParameters,settings),settings};
+  };
+  let {proposal,settings:importSettings} = await readPlan();
+  let decisions;
+  if (typeof reviewChanges==='function') {
+    let refreshed = false;
+    while (proposal.changes.some(change=>change.status==='review' && hasSyncReviewAction(change))) {
+      const snapshot = syncReviewSnapshot(proposal,importSettings);
+      const rows = proposal.changes.filter(change=>change.status==='review').map(change=>({
+        id:change.id,title:change.title,description:change.description,reason:change.reason,
+        reviewDelete:change.reviewDelete,reviewReplace:change.reviewReplace,reviewAdd:change.reviewAdd,
+        forkReview:change.forkReview,groupReview:change.groupReview,propertyReview:change.propertyReview,
+        factReview:change.factReview,annotationReview:change.annotationReview,boxReview:change.boxReview,
+        identityReview:change.identityReview,namespaceReview:change.namespaceReview,reviewBlocker:change.reviewBlocker,
+        ...syncReviewFilterMetadata(change)
+      }));
+      decisions = await reviewChanges(ontologyName,rows,{
+        refreshed,prefixes:proposal._syncContext.oldPrefixes,
+        plannedCount:proposal.changes.filter(change=>change.status==='planned').length
+      });
+      if (decisions==null || !sameContext()) return {status:'cancelled'};
+      ({proposal,settings:importSettings} = await readPlan());
+      if (snapshot===syncReviewSnapshot(proposal,importSettings)) break;
+      decisions = undefined;
+      refreshed = true;
+    }
+  }
+  const reviewed = reviewSyncChanges(proposal,decisions);
+  const saveInventory = shouldSaveSyncAxiomInventory(ontology, importSettings);
+  let inventoryRevision, inventoryWarning;
+  if (saveInventory) {
+    try {
+      inventoryRevision = await Meteor.callAsync('owlgred.sync.axiomInventoryRevision',context);
+    } catch (error) {
+      inventoryWarning = error.reason || 'Could not open the axiom inventory for this sync.';
+    }
+  }
+  if (!sameContext()) throw new Error('The active diagram, project or version changed during the upload.');
+
+  const boxDeletionDecisions = reviewed.changes.filter(change => change.deletionEvidence)
+    .map(({iri, bucket, status, reason}) => ({iri, bucket, status, reason}));
+  if (boxDeletionDecisions.length)
+    console.info('OWLGrEd box deletion decisions', boxDeletionDecisions, reviewed.warnings);
+  const namespaceDecisions = reviewed.changes.filter(change => change.category === 'namespace')
+    .map(({field, status, description, reason}) => ({prefix: field, status, description, reason}));
+  if (namespaceDecisions.length) console.info('OWLGrEd namespace decisions', namespaceDecisions);
+  const classExpressionWarnings = reviewed.warnings?.filter(warning=>warning.code==='CLASS_EXPRESSION_DEFERRED');
+  const classExpressionDecisions = reviewed.changes.filter(change=>change.category==='compartment' &&
+      change.bucket==='classes' && change.field?.endsWith('ClassExpressions') && !change.approved)
+    .map(({iri,field,operation,status,reason})=>({iri,field,operation,status,reason}));
+  if (classExpressionDecisions.length || classExpressionWarnings?.length)
+    console.info('OWLGrEd Class expression decisions', classExpressionDecisions, classExpressionWarnings);
+  const result = await visualizeOntologySync(reviewed.ontology, importSettings, {
+    execute: true,
+    layout: {
+      editor: Interpreter.editor,
+      x: 200, y: 200,
+      execute: (command, args) => Interpreter.execute(command, args)
+    }
+  });
+  if (saveInventory && !result.aborted && sameContext()) {
+    if (Number.isSafeInteger(inventoryRevision)) {
+      try {
+        const hasAxiomRows = ontology.anonymousDisjointUnions?.length || ontology.classEnumerationAxioms?.length ||
+          ontology.classValueRestrictionAxioms?.length || ontology.anonymousClassAxioms?.length ||
+          ontology.mixedDisjointClassGroups?.length || ontology.anonymousDisjointClassGroups?.length ||
+          ontology.sourceRdfQuads.some(row=>[HAS_KEY,PROPERTY_CHAIN_AXIOM].includes(row.predicate.value) ||
+          row.predicate.value===INVERSE_OF && row.subject.termType==='NamedNode' ||
+          row.predicate.value===RDF+'type' && (row.object.termType==='BlankNode' ||
+            row.object.value===OWL+'AllDisjointClasses') ||
+          row.predicate.value===RDFS+'subClassOf' && row.subject.termType==='BlankNode' ||
+          [OWL+'equivalentClass',OWL+'disjointWith'].includes(row.predicate.value) &&
+            row.subject.termType==='BlankNode' && row.object.termType==='BlankNode');
+        const diagram = await readExistingDiagram({...context,axiomAnnotationsOnly:!hasAxiomRows});
+        const reviewedEquivalentGroups = reviewed.changes
+          .filter(change=>change.field==='allEquivalentClasses' && change.previousStatus==='review')
+          .map(change=>change.newValue ?? change.oldValue);
+        const reviewedDifferentGroups = reviewed.changes
+          .filter(change=>change.field==='allDifferent' && change.previousStatus==='review')
+          .map(change=>change.newValue ?? change.oldValue);
+        const reviewedSameGroups = reviewed.changes
+          .filter(change=>change.field==='sameAsGroups' && change.previousStatus==='review')
+          .map(change=>change.newValue ?? change.oldValue);
+        const reviewedPropertyPairs = reviewed.changes
+          .filter(change=>change.field==='disjointPropertyPair' && change.operation==='add' && change.previousStatus==='review')
+          .map(change=>({bucket:change.bucket,members:change.newValue.disjointPair}));
+        const reviewedEquivalentPropertyPairs = reviewed.changes
+          .filter(change=>change.previousStatus==='review').flatMap(change=>{
+            if (change.field==='equivalentPropertyComponent')
+              return change.newValue.withheldPairs.map(members=>({bucket:change.bucket,members}));
+            if (change.field==='equivalentPropertyPair' && change.operation==='add')
+              return [{bucket:change.bucket,members:change.newValue.equivalentPair}];
+            return [];
+          });
+        const reviewedSubPropertyPairs = reviewed.changes
+          .filter(change=>change.field==='subPropertyPair' && change.operation==='add' && change.previousStatus==='review')
+          .map(change=>({bucket:change.bucket,members:change.newValue.subPropertyPair}));
+        const inventory = buildSyncAxiomInventory(ontology,importSettings,{
+          diagram, datatypeName:getDatatypeLocalName, legacyQualifiers:importedLegacyQualifierNames(ontology),
+          applied:result.applied, reviewedEquivalentGroups, reviewedDifferentGroups, reviewedSameGroups,
+          reviewedPropertyPairs, reviewedEquivalentPropertyPairs, reviewedSubPropertyPairs
+        });
+        if (sameContext()) {
+          const snapshot = syncAxiomInventorySnapshot(inventory,ontology);
+          const saved = await Meteor.callAsync('owlgred.sync.saveAxiomInventory',context,inventoryRevision,snapshot);
+          result.axiomInventory = {status:'saved',...saved};
+        }
+      } catch (error) {
+        inventoryWarning = error.reason || error.message || 'Could not save the axiom inventory.';
+      }
+    }
+    if (inventoryWarning) result.warnings.push('Axiom inventory additions could not be saved. '+inventoryWarning);
+  }
+  if (result.warnings?.length) console.warn('OWLGrEd sync', result.warnings, result.deferred, result.failures);
+  if (sameContext()) Interpreter.showReportMsg(buildSyncReport(ontologyName, reviewed, result));
+  return {...result, boxDeletionDecisions, namespaceDecisions};
 }
 
-
-async function loadOntololgyFromProjectRDFLibOWLGrEd(ontologyText, ontologyName) {
-  let ontology = await saveOntologyRDFlib(ontologyText);
-  
-  const importSettings = await getImportParameters();
-  ontology = await createOntologyStructure(ontology, importSettings);
-
-  await Meteor.callAsync(
-    "importOntologyOWLGrEd",
-    { projectId: Session.get("activeProject"), versionId: Session.get("versionId") },
-    ontology,
-    ontologyName,
-    importSettings
-  );
+async function loadOntololgyN3OWLGrEd(ontologyText, ontologyName, syncParameters = {},
+    context = currentUploadContext(), contentType, reviewChanges) {
+  return syncUploadedOntology(() => saveOntologyN3(ontologyText, contentType), ontologyName, syncParameters, context, reviewChanges);
 }
 
+async function loadOntololgyFunctionalSyntaxOWLGrEd(ontologyText, ontologyName, syncParameters = {},
+    context = currentUploadContext(), reviewChanges) {
+  return syncUploadedOntology(() => saveOntologyFunctionalSyntax(ontologyText), ontologyName, syncParameters, context, reviewChanges);
+}
 
-async function saveOntologyRDFlib(ontologyText) {
-  // returns the same ontologyStructure shape as saveOntologyN3()
-  return await Meteor.callAsync('loadOwlRDFLib', ontologyText);
+async function loadOntololgyRDFLibOWLGrEd(ontologyText, ontologyName, syncParameters = {},
+    context = currentUploadContext(), contentType, reviewChanges) {
+  return syncUploadedOntology(() => saveOntologyRDFlib(ontologyText, {contentType, includeSource: true}),
+    ontologyName, syncParameters, context, reviewChanges);
+}
+
+async function importProjectOntology(parse, ontologyName, {projectId, versionId}) {
+  const importSettings = await getImportParameters(projectId);
+  const ontology = await parse(importSettings);
+  const structure = await createOntologyStructure(ontology, importSettings);
+  const diagramId = await Meteor.callAsync('importOntologyOWLGrEd',
+    {projectId, versionId}, structure, ontologyName, importSettings);
+  printImportAxiomInventory(structure.importAxiomInventory, structure, diagramId);
+  return diagramId;
+}
+
+async function loadOntololgyFromProjectFunctionalSyntaxOWLGrEd(ontologyText, ontologyName,
+    context = currentUploadContext()) {
+  return importProjectOntology(settings => {
+    const {unsupported, hidden} = importAxiomInventoryOptions(settings);
+    return saveOntologyFunctionalSyntax(ontologyText, unsupported || hidden);
+  }, ontologyName, context);
+}
+
+async function loadOntololgyFromProjectN3OWLGrEd(ontologyText, ontologyName, contentType,
+    context = currentUploadContext()) {
+  return importProjectOntology(() => saveOntologyN3(ontologyText, contentType), ontologyName, context);
+}
+
+async function loadOntololgyFromProjectRDFLibOWLGrEd(ontologyText, ontologyName, contentType,
+    context = currentUploadContext()) {
+  return importProjectOntology(() => saveOntologyRDFlib(ontologyText, {contentType, includeSource: true}),
+    ontologyName, context);
+}
+
+async function saveOntologyRDFlib(ontologyText, options) {
+  return options ? Meteor.callAsync('loadOwlRDFLib', ontologyText, options)
+    : Meteor.callAsync('loadOwlRDFLib', ontologyText);
 }
 
 // async function loadOntololgyRDFLibOWLGrEd(ontologyText, ontologyName) {
@@ -117,12 +265,28 @@ async function saveOntologyRDFlib(ontologyText) {
 	// });
 // }
 
-function saveOntologyN3(ontologyText){
+function saveOntologyN3(ontologyText, contentType) {
+  const parser = new Parser({format: contentType, formulaScopedBlankNodes: true});
+  const quads = parser.parse(ontologyText);
+  return createRdfImportStructure(quads, parser._prefixes);
+}
 
-	const parser = new Parser();
-	const quads = parser.parse(ontologyText);
-	const store = new Store(quads);
-	let prefixes = parser._prefixes;
+function saveOntologyFunctionalSyntax(ontologyText, captureInventory = true) {
+  const spans = captureInventory ? [] : null;
+  const {quads, prefixes, declarationHints} = functionalSyntaxToRdf(ontologyText, spans ? {
+    captureAxiom(node, statements) {
+      spans.push({type:node.name,start:node.offset,end:node.end,keys:statements.map(sourceQuadKey)});
+    }
+  } : undefined);
+  const structure = createRdfImportStructure(quads, prefixes, declarationHints);
+  structure.sourceFunctionalSyntax = ontologyText;
+  if (spans) structure.importAxiomSpans = spans;
+  return structure;
+}
+
+function createRdfImportStructure(quads, prefixes, declarationHints = []) {
+  const store = new Store(quads);
+  store.addQuads(declarationHints);
 
 	const ontologyQuads = store.getQuads(
 	  null,
@@ -138,19 +302,162 @@ function saveOntologyN3(ontologyText){
 
 	let ontologyStructure = makeState(prefixes);
 
+  const anonymousUnions = expandDisjointUnions(store, ontologyStructure);
+
 	discoverEntitiesN3(store, ontologyStructure, prefixes)
 
 	routeTriplesN3(store, ontologyStructure, prefixes)
+  if (anonymousUnions.length) ontologyStructure.anonymousDisjointUnions = anonymousUnions
+    .map(({members,...axiom})=>({...axiom,members:members.map(term=>{
+      if (term.termType==='NamedNode') return {iri:term.value,text:expressionEntityName(term.value,prefixes)};
+      return {text:serializeClassExpression(store,term,prefixes).text};
+    })}));
 
 	extendWithQualifierAnnotationsN3(store, ontologyStructure, prefixes)
 
 	extendWithAnnotationsN3(store, ontologyStructure)
+
+    captureAnnotatedOWL2AxiomsN3(store, ontologyStructure);
+    recordUnknownOWL2PredicatesN3(store, ontologyStructure);
+
+
+	// v0.10: Preserve the COMPLETE parsed RDF dataset as JSON-compatible RDF/JS
+	// terms. This is a lossless source record, NOT a graphical axiom or an
+	// instruction to replay stale data after a diagram is edited.
+	const sourceTermV10 = t => {
+		if (t.termType === 'Quad') return {termType: 'Quad',
+			subject: sourceTermV10(t.subject), predicate: sourceTermV10(t.predicate),
+			object: sourceTermV10(t.object), graph: sourceTermV10(t.graph)};
+		if (t.termType === 'Literal') return {termType: 'Literal', value: t.value,
+			language: t.language || '', datatype: t.datatype?.value || '',
+			...(t.direction ? {direction: t.direction} : {})};
+		return {termType: t.termType, value: t.value};
+	};
+	ontologyStructure.sourceRdfQuads = quads.map(q => ({
+		subject:sourceTermV10(q.subject),
+		predicate:sourceTermV10(q.predicate),
+		object:sourceTermV10(q.object),
+		graph:sourceTermV10(q.graph)
+	}));
 
 	// console.log("ontologyStructure3", ontologyStructure)
 
 	return ontologyStructure
 }
 
+function expandDisjointUnions(store, state) {
+  const anonymous = [];
+  const type = namedNode(RDF + 'type');
+  const owlClass = namedNode(OWL + 'Class');
+  for (const statement of store.getQuads(null, namedNode(OWL + 'disjointUnionOf'), null, null)) {
+    const {subject, object: list, graph, predicate} = statement;
+    const members = readClassOperands(store, list, graph, true);
+    store.removeQuad(statement);
+    if (subject.termType !== 'NamedNode' || members.length < 2 ||
+        members.some(term=>term.equals(subject)) ||
+        !members.every(term => term.termType === 'NamedNode' || term.termType === 'BlankNode') ||
+        new Set(members.map(term => term.id)).size !== members.length) {
+      state.unprocessedAxioms.push({type: 'MalformedDisjointUnion', subject: subject.value,
+        predicate: predicate.value, target: list.value, reason: 'Expected a named class and a list of distinct class expressions'});
+      continue;
+    }
+
+    // Make undeclared named operands visible to the normal class importer.
+    for (const term of [subject, ...members]) {
+      if (term.termType === 'NamedNode') store.addQuad(term, type, owlClass, graph);
+    }
+    if (members.some(term=>term.termType==='BlankNode')) {
+      anonymous.push({
+        statement:[subject.value,predicate.value,list.value,graph.value],
+        owner:subject.value,members
+      });
+      continue;
+    }
+
+    const union = blankNode();
+    store.addQuad(subject, namedNode(OWL + 'equivalentClass'), union, graph);
+    store.addQuad(union, type, owlClass, graph);
+    store.addQuad(union, namedNode(OWL + 'unionOf'), list, graph);
+    if (members.length === 2) {
+      store.addQuad(members[0], namedNode(OWL + 'disjointWith'), members[1], graph);
+    } else {
+      const group = blankNode();
+      store.addQuad(group, type, namedNode(OWL + 'AllDisjointClasses'), graph);
+      store.addQuad(group, namedNode(OWL + 'members'), list, graph);
+    }
+  }
+  return anonymous;
+}
+
+
+/** OWL2 owl:Axiom annotations with exact triple identity/provenance. */
+function captureAnnotatedOWL2AxiomsN3(store, state) {
+  const annPredicates = new Set([OWL + 'annotatedSource', OWL + 'annotatedProperty',
+    OWL + 'annotatedTarget', RDF + 'type']);
+  for (const q of store.getQuads(null, namedNode(RDF + 'type'), namedNode(OWL + 'Axiom'), null)) {
+    const ax = q.subject;
+    const one = pred => store.getQuads(ax, namedNode(pred), null, null)[0]?.object;
+    const source = one(OWL + 'annotatedSource');
+    const predicate = one(OWL + 'annotatedProperty');
+    const target = one(OWL + 'annotatedTarget');
+    if (!source || predicate?.termType !== 'NamedNode' || !target) continue;
+    const term = t => ({termType:t.termType, value:t.value,
+      ...(t.termType === 'Literal' ? {lang:t.language || null, dt:t.datatype?.value || null} : {})});
+    const annotations = store.getQuads(ax, null, null, null)
+      .filter(x => !annPredicates.has(x.predicate.value))
+      .map(x => ({p:x.predicate.value, v:x.object.value,
+        lang:x.object.language || null, dt:x.object.datatype?.value || null}));
+    const record = {source:source.value, predicate:predicate.value, target:target.value,
+      sourceTerm:term(source), targetTerm:term(target),
+      axiomNode:ax.termType === 'BlankNode' ? '_:' + ax.value : ax.value,
+      annotations};
+    state.annotatedAxioms.push(record);
+    const cls = state.classes[source.value];
+    if (cls) (cls.axiomAnnotations ||= []).push(record);
+  }
+}
+
+/** Auditable diagnostic for UNKNOWN owl: predicates; not a fake success marker.
+ * Known OWL 2 RDF scaffolding is handled elsewhere. No claim that this ledger
+ * alone is persisted or roundtrip-exportable; I5/I6 must verify that separately.
+ */
+function recordUnknownOWL2PredicatesN3(store, state) {
+  const known = new Set([
+    'imports','versionIRI','priorVersion','versionInfo','backwardCompatibleWith',
+    'incompatibleWith','deprecated','equivalentClass','disjointWith',
+    'disjointUnionOf','sameAs','differentFrom','oneOf','intersectionOf',
+    'unionOf','complementOf','datatypeComplementOf','onDatatype','withRestrictions',
+    'onProperty','someValuesFrom','allValuesFrom','hasValue','hasSelf',
+    'minCardinality','maxCardinality','cardinality','minQualifiedCardinality',
+    'maxQualifiedCardinality','qualifiedCardinality','onClass','onDataRange',
+    'onDataType','members','distinctMembers','hasKey','propertyChainAxiom',
+    'inverseOf','equivalentProperty','propertyDisjointWith','sourceIndividual',
+    'assertionProperty','targetIndividual','targetValue',
+    'annotatedSource','annotatedTarget','annotatedProperty'
+  ]);
+  const term = t => ({termType:t.termType, value:t.value,
+    ...(t.termType === 'Literal' ? {lang:t.language || null, dt:t.datatype?.value || null} : {})});
+  const related = (bn, visited = new Set()) => {
+    if (bn.termType !== 'BlankNode' || visited.has(bn.value)) return [];
+    visited.add(bn.value);
+    const quads = [];
+    for (const q of store.getQuads(bn, null, null, null)) {
+      quads.push({subject:term(q.subject), predicate:term(q.predicate), object:term(q.object)});
+      if (q.object.termType === 'BlankNode') quads.push(...related(q.object, visited));
+    }
+    return quads;
+  };
+  for (const q of store.getQuads(null, null, null, null)) {
+    if (!q.predicate.value.startsWith(OWL)) continue;
+    const local = q.predicate.value.slice(OWL.length);
+    if (known.has(local)) continue;
+    state.unprocessedAxioms.push({
+      reason:'UNRECOGNIZED_OWL_PREDICATE_REQUIRES_REVIEW',
+      subject:term(q.subject), predicate:q.predicate.value, object:term(q.object),
+      blankNodeGraph:related(q.object)
+    });
+  }
+}
 
 function makeState(prefixes = {}) {
   return {
@@ -158,6 +465,8 @@ function makeState(prefixes = {}) {
     classes: {}, individuals: {}, objectProperties: {}, dataProperties: {}, annotationProperties: {}, dataTypes: {}, allDisjointClasses: [], allDisjointProperties: [], allDifferent: [],
 
     unprocessedAxioms: [],
+    annotatedAxioms: [],
+    negativeAssertionAnnotations: [],
     _usedQuadKeys: new Set(),
 	
 
@@ -171,7 +480,7 @@ function makeState(prefixes = {}) {
 
 // convert IRI to prefixed name ---
 function iriToPrefixed(iri, prefixes = {}) {
-  if (!iri) return iri;
+  if (!iri || iri.startsWith('_:')) return iri;
 
   // Expand RDF/XML entity-style namespace usage:
   //   &Prefix;LocalName
@@ -187,7 +496,7 @@ function iriToPrefixed(iri, prefixes = {}) {
       const local = iri.slice(base.length);
 
       if (prefix === '' || prefix === ':') {
-        return local;
+        return local || ':';
       }
 
       return `${prefix}:${local}`;
@@ -259,18 +568,6 @@ function makePrefixFromNamespace(namespace, prefixes) {
 
 
 
-// --- helper: detect built-in datatypes ---
-function isBuiltInDatatype(iri) {
-  return (
-    iri.startsWith(XSD) ||
-    iri === RDFS + 'Literal' ||
-    iri === RDF + 'langString' ||
-    iri === RDF + 'PlainLiteral' ||
-    iri === OWL + 'real' ||
-    iri === OWL + 'rational'
-  );
-}
-
 // --- helper: parse an owl:Restriction blank node into a structured object ---
 function parseRestriction(store, bn) {
   if (!bn || bn.termType !== 'BlankNode') return null;
@@ -300,6 +597,7 @@ function parseRestriction(store, bn) {
   const some = getO(OWL + 'someValuesFrom')[0];
   const all  = getO(OWL + 'allValuesFrom')[0];
   const hv   = getO(OWL + 'hasValue')[0];
+  const hs   = getO(OWL + 'hasSelf')[0];
 
   // Cardinalities
   const minCard = getO(OWL + 'minCardinality')[0];
@@ -318,6 +616,8 @@ function parseRestriction(store, bn) {
     bnode: `_:${bn.value}`,
     onProperty: onProp,
     inverse,   // <— NEW FIELD
+    // ObjectHasSelf has a boolean literal; false must not be treated as true.
+    hasSelf: hs?.termType === 'Literal' ? (hs.value === 'true' || hs.value === '1') : null,
 
     // fillers (IRIs)
     someValuesFrom: some?.termType === 'NamedNode' ? some.value : null,
@@ -346,6 +646,155 @@ function parseRestriction(store, bn) {
 }
 
 
+
+// Run before individual discovery so schema references cannot become Object boxes.
+function inferRdfSchema(rows, objects, state, pushType, named) {
+  const classes = new Set(Object.keys(state.classes));
+  const datatypes = new Set(Object.keys(state.dataTypes ?? {}));
+  const datatype = iri => isBuiltInDatatype(iri) || datatypes.has(iri);
+  const generic = new Map();
+  const objectEvidence = new Set();
+  const dataEvidence = new Set();
+  const propertyRelations = new Map();
+  const propertyRelationPredicates = new Set([RDFS + 'subPropertyOf', OWL + 'equivalentProperty', OWL + 'propertyDisjointWith']);
+  const annotationKind = OWL + 'AnnotationProperty';
+  const lexicalLabels = new Set(['prefLabel', 'altLabel', 'hiddenLabel'].map(name => SKOS + name));
+  const classAxioms = new Set([RDFS + 'subClassOf', OWL + 'equivalentClass', OWL + 'disjointWith', OWL + 'complementOf']);
+  const objectCharacteristics = new Set(['InverseFunctional', 'Transitive', 'Symmetric', 'Asymmetric',
+    'Reflexive', 'Irreflexive'].map(name => OWL + name + 'Property'));
+  const addClass = term => {
+    if (term.termType === 'NamedNode' && !datatype(term.value)) classes.add(term.value);
+  };
+  const addObject = term => {
+    if (term.termType === 'NamedNode') objectEvidence.add(term.value);
+  };
+  const keyOf = term => term.termType + ':' + term.value;
+  const ontologyNodes = new Set(rows.filter(q => q.predicate.value === RDF + 'type' &&
+    q.object.value === OWL + 'Ontology').map(q => keyOf(q.subject)));
+  const outgoing = new Map();
+  const incoming = new Map();
+  for (const {subject, predicate, object} of rows) {
+    const s = subject.value, p = predicate.value, o = object.value;
+    if (object.termType === 'BlankNode') {
+      const references = incoming.get(o) ?? [];
+      references.push(subject);
+      incoming.set(o, references);
+      const targets = outgoing.get(keyOf(subject)) ?? [];
+      targets.push(o);
+      outgoing.set(keyOf(subject), targets);
+    }
+    if (classAxioms.has(p) && ![subject, object].some(t => t.termType === 'NamedNode' && datatype(t.value))) {
+      addClass(subject);
+      addClass(object);
+    } else if (p === OWL + 'onClass' || p === OWL + 'hasKey') {
+      addClass(p === OWL + 'onClass' ? object : subject);
+    } else if ((p === RDFS + 'domain' && (state.objectProperties[s] || state.dataProperties[s])) ||
+               (p === RDFS + 'range' && state.objectProperties[s])) {
+      addClass(object);
+    } else if (p === RDF + 'type' && o === RDF + 'Property' && subject.termType === 'NamedNode') {
+      generic.set(s, subject);
+    }
+    if (skosObjectProperties.has(p) && (object.termType === 'NamedNode' || object.termType === 'BlankNode')) {
+      addObject(predicate);
+    }
+    if (p === OWL + 'propertyChainAxiom' || p === OWL + 'inverseOf' || p === RDF + 'type' && objectCharacteristics.has(o)) {
+      addObject(subject);
+      if (p === OWL + 'inverseOf') addObject(object);
+      if (p === OWL + 'propertyChainAxiom') {
+        const seen = new Set();
+        let cell = object;
+        while (cell?.termType === 'BlankNode' && !seen.has(cell.value)) {
+          seen.add(cell.value);
+          if (Array.isArray(cell.elements)) { cell.elements.forEach(addObject); break; }
+          for (const member of objects(cell, RDF + 'first')) addObject(member);
+          cell = objects(cell, RDF + 'rest')[0];
+        }
+      }
+    }
+    if (p === OWL + 'propertyChainAxiom' && Array.isArray(object.elements)) object.elements.forEach(addObject);
+    if (propertyRelationPredicates.has(p) && subject.termType === 'NamedNode' && object.termType === 'NamedNode') {
+      for (const [left, right] of [[s, o], [o, s]]) {
+        const neighbors = propertyRelations.get(left) ?? [];
+        neighbors.push(right);
+        propertyRelations.set(left, neighbors);
+      }
+    }
+    if (p === OWL + 'onProperty') {
+      if (objects(subject, OWL + 'onClass').length || objects(subject, OWL + 'hasSelf').length ||
+          objects(subject, OWL + 'hasValue').some(t => t.termType !== 'Literal')) addObject(object);
+      if (object.termType === 'NamedNode' && (objects(subject, OWL + 'onDataRange').length ||
+          objects(subject, OWL + 'hasValue').some(t => t.termType === 'Literal'))) dataEvidence.add(o);
+    }
+    if (lexicalLabels.has(p) && !state.objectProperties[p] && !state.dataProperties[p]) {
+      pushType(predicate, named(annotationKind));
+    }
+  }
+  const propertyKinds = iri => [state.objectProperties[iri], state.dataProperties[iri], state.annotationProperties[iri]];
+  for (const [evidence, bucket] of [[objectEvidence, state.objectProperties], [dataEvidence, state.dataProperties]]) {
+    const queue = [...Object.keys(bucket), ...evidence];
+    const visited = new Set();
+    for (const iri of queue) {
+      if (visited.has(iri)) continue;
+      visited.add(iri);
+      for (const neighbor of propertyRelations.get(iri) ?? []) {
+        if (!generic.has(neighbor) || propertyKinds(neighbor).some(Boolean)) continue;
+        evidence.add(neighbor);
+        queue.push(neighbor);
+      }
+    }
+  }
+  const inspectEndpoint = (term, type, expressions) => term.termType === 'NamedNode' ? type(term.value) :
+    term.termType === 'BlankNode' && expressions.some(iri => objects(term, iri).length);
+  const unresolved = [];
+  const candidates = [];
+  for (const [iri, term] of generic) {
+    if (propertyKinds(iri).some(Boolean)) continue;
+    const domain = objects(term, RDFS + 'domain');
+    const range = objects(term, RDFS + 'range');
+    const hasClassDomain = domain.length && domain.every(t => inspectEndpoint(t,
+      name => !datatype(name) && !propertyKinds(name).some(Boolean),
+      ['unionOf', 'intersectionOf', 'complementOf', 'onProperty'].map(field => OWL + field)));
+    if (hasClassDomain) domain.forEach(addClass);
+    candidates.push({iri, term, hasClassDomain, range});
+  }
+  for (const {iri, term, hasClassDomain, range} of candidates) {
+    const objectUse = objectEvidence.has(iri);
+    const dataUse = dataEvidence.has(iri);
+    const classRange = range.length && range.every(t => inspectEndpoint(t,
+      name => classes.has(name), [OWL + 'complementOf', OWL + 'onProperty']));
+    const datatypeRange = range.length && range.every(t => inspectEndpoint(t,
+      datatype, [OWL + 'onDatatype', OWL + 'datatypeComplementOf']));
+    if (!dataUse && (objectUse && !datatypeRange || hasClassDomain && classRange)) {
+      pushType(term, named(OWL + 'ObjectProperty'));
+    } else if (!objectUse && (dataUse && !classRange || hasClassDomain && (!range.length || datatypeRange))) {
+      pushType(term, named(OWL + 'DatatypeProperty'));
+    } else {
+      unresolved.push(iri);
+    }
+  }
+  for (const iri of objectEvidence) {
+    if (!generic.has(iri) && !propertyKinds(iri).some(Boolean) && !dataEvidence.has(iri)) {
+      pushType(named(iri), named(OWL + 'ObjectProperty'));
+    }
+  }
+  for (const iri of classes) pushType(named(iri), named(OWL + 'Class'));
+  if (unresolved.length) state.unsupportedGenericProperties = unresolved;
+
+  // A blank resource owned only by ontology annotations is not an individual.
+  const descendants = new Set();
+  const pending = [...ontologyNodes].flatMap(key => outgoing.get(key) ?? []);
+  for (const id of pending) {
+    if (descendants.has(id)) continue;
+    descendants.add(id);
+    pending.push(...(outgoing.get('BlankNode:' + id) ?? []));
+  }
+  const shared = [...descendants].filter(id => incoming.get(id).some(term =>
+    !ontologyNodes.has(keyOf(term)) && (term.termType !== 'BlankNode' || !descendants.has(term.value))));
+  for (const id of shared) {
+    if (descendants.delete(id)) shared.push(...(outgoing.get('BlankNode:' + id) ?? []));
+  }
+  return [...descendants].map(id => '_:' + id);
+}
 
 function discoverEntitiesN3(store, state, prefixes = {}) {
   const type = namedNode(RDF + 'type');
@@ -381,9 +830,11 @@ function discoverEntitiesN3(store, state, prefixes = {}) {
     if (s.termType !== 'NamedNode' || o.termType !== 'NamedNode') return;
 
     const sIri = s.value;
-    const oIri = o.value;
+    // ODRL declares some SKOS relations as annotations. Use their SKOS object-property types.
+    const oIri = skosObjectProperties.has(sIri) && o.value === OWL + 'AnnotationProperty'
+      ? OWL + 'ObjectProperty' : o.value;
 
-    if (oIri === OWL + 'Class') {
+    if (oIri === OWL + 'Class' || oIri === RDFS + 'Class') {
       ensure(state.classes, sIri, iri => ({
         ...makeEntity(iri, 'Class'),
         superClasses: [],
@@ -445,17 +896,19 @@ function discoverEntitiesN3(store, state, prefixes = {}) {
       return;
     }
 
-    //  Skip adding owl:NamedIndividual as a "type"
     if (oIri === OWL + 'NamedIndividual') {
-      // We don't create or add this to types. Just ignore this axiom.
+      ensure(state.individuals, sIri, iri => ({
+        ...makeEntity(iri, 'Individual'), types: [], dataFacts: [], objFacts: []
+      }));
       return;
     }
 
-    //  Treat as an Individual ONLY if:
-    //  - subject is not already a schema entity (prop/class/datatype/annotationProp)
-    //  - object is NOT any of the schema/entity kinds above
-    //  - object is NOT owl:NamedIndividual (handled just above)
-	if (!isAlreadySchemaEntity(sIri) && oIri !== OWL + 'Ontology') {
+    if (oIri === RDF + 'Property' || oIri === OWL + 'AllDisjointClasses') return;
+
+    // A named class assertion can give an existing schema IRI an individual view.
+    const classAssertion = state.classes[oIri] || oIri === OWL + 'Thing' || oIri === OWL + 'Nothing' ||
+      ![RDF, RDFS, OWL, XSD].some(namespace => oIri.startsWith(namespace));
+    if (oIri !== OWL + 'Ontology' && (classAssertion || state.individuals[sIri] || !isAlreadySchemaEntity(sIri))) {
 	  ensure(state.individuals, sIri, iri => ({
 		...makeEntity(iri, 'Individual'),
 		types: [],
@@ -497,9 +950,11 @@ function discoverEntitiesN3(store, state, prefixes = {}) {
   
 	const schemaTypes = new Set([
 	  OWL + 'Class',
+	  RDFS + 'Class',
 	  OWL + 'ObjectProperty',
 	  OWL + 'DatatypeProperty',
 	  OWL + 'AnnotationProperty',
+	  OWL + 'NamedIndividual',
 	  RDFS + 'Datatype',
 	  OWL + 'Datatype'
 	]);
@@ -531,6 +986,9 @@ function discoverEntitiesN3(store, state, prefixes = {}) {
 	  }
 	}
 
+  state.ontologyAnnotationBlankNodes = inferRdfSchema(store.getQuads(null, null, null, null),
+    (term, iri) => store.getObjects(term, namedNode(iri), null), state, pushType, namedNode);
+
 	// PASS 2: Process individual class memberships.
 	for (const q of typeQuads) {
 	  if (q.object.termType !== 'NamedNode') continue;
@@ -553,27 +1011,25 @@ function discoverEntitiesN3(store, state, prefixes = {}) {
     ind.types = ind.types.filter(t => t !== OWL + 'NamedIndividual');
   }
   const rdfType = namedNode(RDF + "type");
-const owlOntology = namedNode(OWL + "Ontology");
-
- // collect all ontology subject nodes (can be NamedNode OR BlankNode)
-	const ontologySubjects = new Set(
-	  store.getQuads(null, rdfType, owlOntology, null).map(q => q.subject.id) // .id works for NamedNode/BlankNode
-	);
+  const nonEntitySubjects = new Set(['Ontology','AllDisjointClasses'].flatMap(kind=>
+    store.getQuads(null,rdfType,namedNode(OWL+kind),null).map(q=>q.subject.id)));
+  const unsupportedGeneric = new Set(state.unsupportedGenericProperties);
   // Include subjects that are not schema entities
   for (const q of store.getQuads(null, null, null, null)) {
 	  const s = q.subject;
 	  const o = q.object;
 
-	  // if subject is the ontology node (including _:n0), skip
-	  if (ontologySubjects.has(s.id)) continue;
+		  if (nonEntitySubjects.has(s.id)) continue;
 
 	  if (s.termType === "NamedNode") {
 		const sIri = s.value;
+        if (unsupportedGeneric.has(sIri)) continue;
 
 		// object might not be a NamedNode (Literal/BlankNode), so guard it
 		const oIri = (o.termType === "NamedNode") ? o.value : null;
 
-		// also optional: skip rdf:type owl:Ontology triples (already covered by ontologySubjects check)
+		// An RDF property declaration is not an individual assertion.
+		if (q.predicate.equals(rdfType) && oIri === RDF + 'Property') continue;
 		if (!isAlreadySchemaEntity(sIri) && !state.individuals[sIri]) {
 		  state.individuals[sIri] = {
 			...makeEntity(sIri, "Individual"),
@@ -588,6 +1044,21 @@ const owlOntology = namedNode(OWL + "Ontology");
   return state;
 }
 
+
+function readNegativeAssertion(store, node, graph) {
+  const one = name => store.getObjects(node, namedNode(OWL + name), graph)[0];
+  const subject = one('sourceIndividual');
+  const property = one('assertionProperty');
+  const target = one('targetIndividual') ?? one('targetValue');
+  if (!['NamedNode', 'BlankNode'].includes(subject?.termType) ||
+      !['NamedNode', 'BlankNode', 'Literal'].includes(target?.termType)) return null;
+  if (property?.termType === 'NamedNode') return quad(subject, property, target, graph);
+  if (property?.termType === 'BlankNode' && target.termType !== 'Literal') {
+    const inverse = store.getObjects(property, namedNode(OWL + 'inverseOf'), graph)[0];
+    if (inverse?.termType === 'NamedNode') return quad(target, inverse, subject, graph);
+  }
+  return null;
+}
 
 function routeTriplesN3(store, state, prefixes = {}) {
 	
@@ -831,7 +1302,7 @@ function routeTriplesN3(store, state, prefixes = {}) {
     (t && t.termType === 'BlankNode') ? ('_:' + t.value) : t?.value;
 
   const ontologySubjects = new Set(
-    store.match(null, $rdf.sym(RDF + 'type'), $rdf.sym(OWL + 'Ontology'), null)
+    store.getQuads(null, namedNode(RDF + 'type'), namedNode(OWL + 'Ontology'), null)
       .map(q => termKey(q.subject))
   );
 
@@ -857,8 +1328,12 @@ function routeTriplesN3(store, state, prefixes = {}) {
 
   // Create (or reuse) an anonymous class bucket for a blank-node class expression.
   // Returns the synthetic IRI used as the class key.
-  const ensureAnonClassForExpr = (bn, manExpr) => {
+  const ensureAnonClassForExpr = (bn, manExpr, classAxiomOperandOnly = false) => {
     const expr = stripOuterParens(manExpr);
+    const retain = cls => {
+      if (!classAxiomOperandOnly) delete cls.classAxiomOperandOnly;
+      return cls.iri;
+    };
 
     // Reuse an existing anonymous class if the same expression was already seen
     if (expr) {
@@ -868,7 +1343,7 @@ function routeTriplesN3(store, state, prefixes = {}) {
         if (existing) {
           (existing.equivalentClassExpressions ||= []);
           if (!existing.equivalentClassExpressions.includes(expr)) existing.equivalentClassExpressions.push(expr);
-          return existingIri;
+          return retain(existing);
         }
       }
 
@@ -878,7 +1353,7 @@ function routeTriplesN3(store, state, prefixes = {}) {
         if (!c) continue;
         if (c.prefixed === '' && Array.isArray(c.equivalentClassExpressions) && c.equivalentClassExpressions.includes(expr)) {
           if (state.anonClassByExpr instanceof Map) state.anonClassByExpr.set(expr, iri);
-          return iri;
+          return retain(c);
         }
       }
     }
@@ -888,6 +1363,7 @@ function routeTriplesN3(store, state, prefixes = {}) {
     if (!state.classes[anonIri]) {
       state.classes[anonIri] = {
         iri: anonIri,
+        classAxiomOperandOnly,
         prefixed: "",          // no printable name; shows as unnamed class in diagram
         label: null,
         comment: null,
@@ -912,42 +1388,364 @@ function routeTriplesN3(store, state, prefixes = {}) {
       if (state.anonClassByExpr instanceof Map) state.anonClassByExpr.set(expr, anonIri);
     }
 
-    return anonIri;
+    return retain(cls);
   };
 
 
+  // Inspect the Boolean operands even when a list is malformed. The
+  // serializer still validates the complete expression before displaying it.
+  const inspectClassExpression = (operand,get,followFillers = false) => {
+    const expressions = [operand], seen = new Set(), seenLists = new Set();
+    const enumerations = [];
+    let hasRestriction = false, hasValueOrSelf = false, hasDataValue = false, inverseRestriction = false;
+    while (expressions.length) {
+      const term = expressions.pop();
+      if (term.termType!=='BlankNode' || seen.has(term.value)) continue;
+      seen.add(term.value);
+      for (const row of get(term,'oneOf')) enumerations.push(row.object);
+      const properties = get(term,'onProperty');
+      if (properties.length) hasRestriction = true;
+      if (properties.some(row=>row.object.termType==='BlankNode')) inverseRestriction = true;
+      const values = get(term,'hasValue');
+      if (get(term,'hasSelf').length || values.length) hasValueOrSelf = true;
+      if (values.some(row=>row.object.termType==='Literal')) hasDataValue = true;
+      for (const row of get(term,'complementOf')) expressions.push(row.object);
+      if (followFillers) {
+        for (const predicate of ['onClass','someValuesFrom','allValuesFrom'])
+          for (const row of get(term,predicate)) expressions.push(row.object);
+      }
+      const lists = ['intersectionOf','unionOf'].flatMap(op=>get(term,op).map(row=>row.object));
+      while (lists.length) {
+        const cell = lists.pop();
+        if (cell.termType==='Collection') {
+          for (const item of cell.elements ?? []) expressions.push(item);
+          continue;
+        }
+        if (!['BlankNode','NamedNode'].includes(cell.termType) || cell.value===RDF+'nil') continue;
+        const key = cell.termType+':'+cell.value;
+        if (seenLists.has(key)) continue;
+        seenLists.add(key);
+        for (const row of get(cell,'first',RDF)) expressions.push(row.object);
+        for (const row of get(cell,'rest',RDF)) lists.push(row.object);
+      }
+    }
+    return {enumerations,hasRestriction,hasValueOrSelf,hasDataValue,inverseRestriction};
+  };
+
+  const recordAnonymousClassAxiom = statement => {
+    const {subject,predicate,object,graph} = statement;
+    const operands = [subject,object].map(term=>term.termType==='NamedNode'
+      ? {iri:term.value}
+      : {text:term.termType==='BlankNode' ? serializeClassExpressionForUI(store,term,prefixes) : null});
+    (state.anonymousClassAxioms ||= []).push({
+      statement:[subject.value,predicate.value,object.value,graph.value],operands
+    });
+    return operands;
+  };
+
+  const routeClassExpression = (statement, owner, operand, field) => {
+    const get = (term,predicate,namespace=OWL) => store.getQuads(term,namedNode(namespace+predicate),null,statement.graph);
+    const scan = inspectClassExpression(operand,get);
+    const {enumerations,hasRestriction} = scan;
+    const {hasValueOrSelf:valueRestriction,hasDataValue,inverseRestriction} = hasRestriction
+      ? inspectClassExpression(operand,get,true) : scan;
+    const candidate = enumerations.length ? null : ['onClass','someValuesFrom','allValuesFrom']
+      .flatMap(predicate=>get(operand,predicate))
+      .map(row=>({row,lists:inspectClassExpression(row.object,get).enumerations}))
+      .find(({lists})=>lists.length);
+    if (!enumerations.length && !candidate && !valueRestriction && !inverseRestriction) return false;
+
+    const filler = candidate?.row.object;
+    const property = candidate && get(operand,'onProperty')[0]?.object;
+    const dataProperty = property?.termType==='NamedNode' && !!state.dataProperties?.[property.value];
+    const hasType = kind => store.getQuads(filler,namedNode(RDF+'type'),namedNode(kind),statement.graph).length;
+    const isDataRange = filler && hasType(RDFS+'Datatype');
+    if (candidate && candidate.row.predicate.value!==OWL+'onClass' && !hasType(OWL+'Class') &&
+        property?.termType!=='BlankNode' && !state.objectProperties?.[property?.value]) {
+      // Keep data enumerations on the existing data-range path.
+      const lists = candidate.lists.map(head=>readClassOperands(store,head,statement.graph,true));
+      const dataLists = lists.every(items=>
+        items.length ? items.every(term=>term.termType==='Literal') : dataProperty);
+      if (!valueRestriction && !inverseRestriction && (isDataRange || dataLists)) return false;
+    }
+
+    const cls = ensureClass(owner);
+    const expression = enumerations.length || !candidate ? serializeClassExpressionForUI(store,operand,prefixes)
+      : !dataProperty && !isDataRange && serializeClassExpression(store,operand,prefixes,new Set(),filler).text;
+    // A disjointness row needs stable named members for import and sync.
+    const rejectedDisjointEnumeration = field==='disjointClassExpressions' &&
+      (candidate?.lists ?? enumerations).some(head=>{
+        const items = readClassOperands(store,head,statement.graph,true);
+        return !items.length || items.some(term=>term.termType!=='NamedNode');
+      });
+    const text = expression && !rejectedDisjointEnumeration ? stripOuterParens(expression) : null;
+    const raw = text && inverseRestriction && field==='superClassExpressions' &&
+      get(operand,'onProperty').some(row=>row.object.termType==='BlankNode') && parseRestriction(store,operand);
+    const direct = raw?.inverse && raw.hasValue==null && raw.hasSelf==null &&
+      [raw.someValuesFrom,raw.allValuesFrom,raw.onClass].some(Boolean);
+    const inventoryField = valueRestriction || inverseRestriction ? 'classValueRestrictionAxioms' : 'classEnumerationAxioms';
+    (state[inventoryField] ||= []).push({
+      statement:[statement.subject.value,statement.predicate.value,statement.object.value,statement.graph.value],
+      owner,field,text,restriction:!!candidate || hasRestriction || valueRestriction,hasDataValue,
+      inverseRestriction,...(direct ? {graphicalRestriction:raw} : {})
+    });
+    if (text) {
+      if (direct) {
+        raw.inverseExpression = text;
+        (cls.restrictions ||= []).push(raw);
+      }
+      else if (!(cls[field] ||= []).includes(text)) cls[field].push(text);
+      if ((candidate || valueRestriction || inverseRestriction) && field==='superClassExpressions')
+        (cls.superClassBlankExpressions ||= {})[operand.value] = text;
+      if (candidate || hasRestriction || valueRestriction || inverseRestriction)
+        (cls.classExpressionRestrictions ||= []).push(text);
+      if (hasDataValue) (cls.dataValueExpressions ||= []).push(text);
+    } else {
+      (state.unprocessedAxioms ||= []).push({type:'UnresolvedClassExpression',
+        subject:owner,predicate:statement.predicate.value});
+    }
+    return true;
+  };
+
+  const routeDisjointClassGroup = statement => {
+    const get = (term,predicate) => store.getQuads(term,namedNode(OWL+predicate),null,statement.graph);
+    const heads = get(statement.subject,'members');
+    const terms = heads.length===1 ? readClassOperands(store,heads[0].object,statement.graph,true) : [];
+    if (terms.length<2) {
+      (state.unprocessedAxioms ||= []).push({type:'UnresolvedDisjointClassGroup',
+        subject:statement.subject.value,predicate:statement.predicate.value});
+      return;
+    }
+
+    const expressions = terms.map(term=>term.termType==='BlankNode'
+      ? serializeClassExpressionForUI(store,term,prefixes) : null);
+    const group = terms.some(term=>term.termType==='BlankNode') ? {
+      statement:[statement.subject.value,statement.predicate.value,statement.object.value,statement.graph.value],
+      operands:terms.map((term,index)=>term.termType==='NamedNode' ? {iri:term.value} : {text:expressions[index]})
+    } : null;
+    if (group) (state.anonymousDisjointClassGroups ||= []).push(group);
+    const enumerated = terms.filter(term=>term.termType==='BlankNode' && get(term,'oneOf').length);
+    if (!enumerated.length) {
+      if (!terms.every((term,index)=>term.termType==='NamedNode' || expressions[index])) {
+        (state.unprocessedAxioms ||= []).push({type:'UnresolvedClassExpression',
+          subject:statement.subject.value,predicate:OWL+'members'});
+        return;
+      }
+      const members = terms.map((term,index)=>{
+        if (expressions[index]) return ensureAnonClassForExpr(term,expressions[index],true);
+        ensureClass(term.value);
+        return term.value;
+      });
+      if (new Set(members).size>=2 && !state.allDisjointClasses.some(group=>
+        group.length===members.length && group.every(iri=>members.includes(iri))))
+        state.allDisjointClasses.push(members);
+      return;
+    }
+
+    const named = terms.filter(term=>term.termType==='NamedNode').map(term=>term.value).sort();
+    const distinct = new Set(named);
+    const operands = new Map();
+    for (const operand of enumerated) {
+      const list = get(operand,'oneOf');
+      const individuals = list.length===1 ? readClassOperands(store,list[0].object,statement.graph,true) : [];
+      if (!individuals.length || individuals.some(term=>term.termType!=='NamedNode')) continue;
+      const expression = serializeClassExpressionForUI(store,operand,prefixes);
+      if (expression) {
+        const members = [...new Set(individuals.map(term=>term.value))].sort();
+        operands.set(JSON.stringify(members),stripOuterParens(expression));
+      }
+    }
+    const supported = named.length+enumerated.length===terms.length && distinct.size===named.length &&
+      (named.length>=2 || enumerated.length>=2) && operands.size===enumerated.length &&
+      named.every(iri=>!isBuiltInDatatype(iri) && !state.dataTypes[iri]);
+    const enumerations = supported ? [...operands.values()] : [];
+    if (group && enumerations.length) group.hasPairProjection = true;
+    (state.mixedDisjointClassGroups ||= []).push({
+      statement:[statement.subject.value,statement.predicate.value,statement.object.value,statement.graph.value],
+      named:[...distinct],enumerations
+    });
+    if (!enumerations.length) {
+      (state.unprocessedAxioms ||= []).push({type:'UnresolvedMixedDisjointClassGroup',
+        subject:statement.subject.value,predicate:OWL+'members'});
+      return;
+    }
+
+    for (const [index,iri] of named.entries()) {
+      const cls = ensureClass(iri);
+      const rows = cls.disjointClassExpressions ||= [];
+      for (const text of enumerations) if (!rows.includes(text)) rows.push(text);
+      for (const other of named.slice(index+1)) {
+        if (!cls.disjointWith.includes(other)) cls.disjointWith.push(other);
+      }
+    }
+  };
+
+  const addDataSuperclassRestriction = (classIri, node) => {
+    const get = predicate => store.getQuads(node,namedNode(OWL+predicate),null,null);
+    const property = get('onProperty')[0]?.object;
+    const qualifier = get('onDataRange')[0]?.object;
+    const isDataProperty = property?.termType==='NamedNode' && state.dataProperties?.[property.value];
+    const dataQuantifier = isDataProperty &&
+      (get('someValuesFrom').length || get('allValuesFrom').length);
+    const unqualifiedDataCardinality = isDataProperty &&
+      ['minCardinality','maxCardinality','cardinality'].some(bound => get(bound).length);
+    if (!qualifier && !dataQuantifier && !unqualifiedDataCardinality) return false;
+
+    const cls = ensureClass(classIri);
+    const text = serializeRestrictionManchester(store,node,prefixes,new Set(),true);
+    if (!text) {
+      (state.unprocessedAxioms ||= []).push({type:'UnresolvedDataRestriction',
+        subject:classIri, predicate:RDFS+'subClassOf'});
+      return true;
+    }
+    if (!(cls.superClassExpressions ||= []).includes(text)) cls.superClassExpressions.push(text);
+    if ((qualifier || dataQuantifier) && !(cls.dataRangeRestrictions ||= []).includes(text)) {
+      cls.dataRangeRestrictions.push(text);
+    }
+    if (isDataProperty && !dataQuantifier) {
+      const restriction = parseRestriction(store,node);
+      if (restriction) {
+        const onDataRangeExpression = qualifier?.termType==='BlankNode'
+          ? serializeDataRangeForUI(store,qualifier,prefixes) : null;
+        (cls.restrictions ||= []).push({...restriction, onDataRangeExpression, redundantDataRangeText:text});
+      }
+    }
+    return true;
+  };
+
+  const addSuperclassRestriction = (cls, node, restriction) => {
+    const text = serializeClassExpressionForUI(store, node, prefixes);
+    const expression = text && stripOuterParens(text);
+    // These expressions have no corresponding restriction line or multiplicity.
+    const unqualified = restriction.onClass === null && restriction.onDataRange === null &&
+      [restriction.minCardinality, restriction.maxCardinality, restriction.cardinality]
+        .some(value => value !== null);
+    if (expression && (restriction.hasValue !== null || unqualified)) {
+      const expressions = (cls.superClassExpressions ||= []);
+      if (!expressions.includes(expression)) expressions.push(expression);
+    } else {
+      (cls.restrictions ||= []).push({...restriction, fallbackExpression: expression});
+    }
+  };
+
+
+  // RDF blank nodes also encode lists, class expressions, and axiom metadata.
+  // Only resource nodes used in individual positions become Object boxes.
+  const reserved = iri => [RDF, RDFS, OWL, XSD].some(namespace => iri.startsWith(namespace));
+  const schemaBlankNodes = new Set(state.ontologyAnnotationBlankNodes);
+  delete state.ontologyAnnotationBlankNodes;
+  const unsupportedGeneric = new Set(state.unsupportedGenericProperties);
+  for (const {subject, predicate, object} of qAll) {
+    if (subject.termType !== 'BlankNode') continue;
+    if (predicate.value === RDF + 'type') {
+      if (object.termType === 'NamedNode' && reserved(object.value) &&
+          ![OWL + 'Thing', OWL + 'Nothing', OWL + 'NamedIndividual'].includes(object.value)) {
+        schemaBlankNodes.add(termKey(subject));
+      }
+    } else if (reserved(predicate.value) &&
+        ![OWL + 'sameAs', OWL + 'differentFrom', RDFS + 'label'].includes(predicate.value) &&
+        !state.isAnnotationProp.has(predicate.value)) {
+      schemaBlankNodes.add(termKey(subject));
+    }
+  }
+  const individualTerm = term => term?.termType === 'NamedNode' ||
+    (term?.termType === 'BlankNode' && !schemaBlankNodes.has(termKey(term)));
+  for (const {subject, predicate, object} of qAll) {
+    if (subject.termType !== 'BlankNode' || !individualTerm(subject)) continue;
+    const isClassAssertion = predicate.value === RDF + 'type' &&
+      (object.termType === 'NamedNode' || object.termType === 'BlankNode');
+    if (isClassAssertion || !reserved(predicate.value) || predicate.value === RDFS + 'label' ||
+        state.isAnnotationProp.has(predicate.value)) {
+      ensureIndividual(termKey(subject));
+    }
+  }
+
+  for (const {predicate, object} of qAll) {
+    if (predicate.value === OWL + 'hasValue' && object.termType === 'BlankNode' && individualTerm(object)) {
+      ensureIndividual(termKey(object));
+    } else if (predicate.value === OWL + 'oneOf') {
+      for (const member of parseRdfList(store, object)) {
+        if (member.termType === 'BlankNode' && individualTerm(member)) ensureIndividual(termKey(member));
+      }
+    }
+  }
+
+  const disjointGroupNode = q=>JSON.stringify([q.subject.termType,q.subject.value,q.graph.value]);
+  const disjointGroupNodes = new Set(qAll.filter(q=>q.predicate.value===RDF+'type' &&
+    q.object.termType==='NamedNode' && q.object.value===OWL+'AllDisjointClasses').map(disjointGroupNode));
   for (const q of qAll) {
     const s = q.subject, p = q.predicate, o = q.object;
+    const subjectKey = termKey(s);
+    if (unsupportedGeneric.has(s.value) || unsupportedGeneric.has(p.value)) continue;
+    if (p.value===RDF+'type' && o.termType==='NamedNode' && o.value===OWL+'AllDisjointClasses' &&
+        ['NamedNode','BlankNode'].includes(s.termType)) {
+      routeDisjointClassGroup(q);
+      continue;
+    }
+    // Axiom-node annotations belong to the group, including when RDF uses a named node.
+    if (disjointGroupNodes.size && p.value!==RDF+'type' && disjointGroupNodes.has(disjointGroupNode(q))) continue;
+    const objectKey = termKey(o);
+    if (s.termType === 'BlankNode' && state.individuals[subjectKey] &&
+        p.value === RDF + 'type' && o.termType === 'NamedNode' &&
+        o.value !== OWL + 'NamedIndividual') {
+      const person = state.individuals[subjectKey];
+      const cls = ensureClass(o.value);
+      if (!person.types.includes(o.value)) person.types.push(o.value);
+      if (cls && !cls.instances.includes(subjectKey)) cls.instances.push(subjectKey);
+      continue;
+    }
 
     // Labels
-    if (p.value === RDFS + 'label' && s.termType === 'NamedNode' && o.termType === 'Literal') {
+    if (p.value === RDFS + 'label' && individualTerm(s) && o.termType === 'Literal') {
       const tgt =
         state.classes[s.value] ||
         state.objectProperties[s.value] ||
         state.dataProperties[s.value] ||
-        state.individuals[s.value] ||
+        state.individuals[subjectKey] ||
         state.annotationProperties[s.value] ||
         state.dataTypes?.[s.value];
       if (tgt) {
+          // Keep the historical display label, plus every original RDF label literal.
+          // Do not collapse multiple languages or discard their datatype metadata.
+          (tgt.labels ||= []).push({
+            p: RDFS + 'label',
+            v: o.value,
+            lang: o.language || null,
+            dt: o.datatype?.value || null
+          });
 		  tgt.label = o.value;
 		  markQuad(q);
 	  }
+      const property = state.objectProperties[s.value];
+      if (property) {
+        const label = {p: p.value, v: o.value, lang: o.language || null, dt: o.datatype?.value || null};
+        if (!property.annotations.some(a => a.p === label.p && a.v === label.v &&
+            a.lang === label.lang && a.dt === label.dt)) property.annotations.push(label);
+      }
       continue;
     }
 
 
     // Individual rdf:type to an anonymous class expression: :ind a [ ... ] .
-    if (p.value === RDF + 'type' && s.termType === 'NamedNode' && o.termType === 'BlankNode' && state.individuals[s.value]) {
+    if (p.value === RDF + 'type' && o.termType === 'BlankNode' &&
+        (s.termType==='NamedNode' || state.individuals[subjectKey])) {
       const man = serializeClassExpressionForUI(store, o, prefixes);
+      const anonIri = man ? ensureAnonClassForExpr(o, man, true) : null;
+      const get = (term,predicate,namespace=OWL) => store.getQuads(term,namedNode(namespace+predicate),null,q.graph);
+      const {hasValueOrSelf,hasDataValue,inverseRestriction} = inspectClassExpression(o,get,true);
+      if (anonIri && (hasValueOrSelf || inverseRestriction))
+        Object.assign(state.classes[anonIri],{hasValueOrSelf,hasDataValue,inverseRestriction});
+      (state.anonymousClassAssertions ||= []).push({
+        iri:subjectKey,node:o.value,graph:q.graph.value,targetIri:anonIri,text:man,hasValueOrSelf,hasDataValue,inverseRestriction
+      });
       if (man) {
-        const anonIri = ensureAnonClassForExpr(o, man);
-        const ind = state.individuals[s.value];
+        const ind = ensureIndividual(subjectKey);
         (ind.types ||= []);
         if (!ind.types.includes(anonIri)) ind.types.push(anonIri);
         const cls = state.classes[anonIri];
         if (cls) {
           (cls.instances ||= []);
-          if (!cls.instances.includes(s.value)) cls.instances.push(s.value);
+          if (!cls.instances.includes(subjectKey)) cls.instances.push(subjectKey);
         }
       }
       continue;
@@ -959,45 +1757,53 @@ function routeTriplesN3(store, state, prefixes = {}) {
     // We materialize it as a no-name class bucket whose EquivalentClasses text contains the Manchester expression,
     // and then attach subclass axioms/restrictions to that bucket.
     if (p.value === RDFS + 'subClassOf' && s.termType === 'BlankNode') {
-      // Ignore the rare case where the subject itself is a Restriction bnode; OWLGrEd treats restrictions as lines, not classes.
-      const subjIsRestriction = parseRestriction(store, s);
-      if (subjIsRestriction) continue;
-
-      const subjMan = serializeClassExpressionForUI(store, s, prefixes);
-      const subjIri = subjMan ? ensureAnonClassForExpr(s, subjMan) : `_:${s.value}`;
-      if (!state.classes[subjIri]) {
-        state.classes[subjIri] = {
-          iri: subjIri,
-          prefixed: "",
-          label: null,
-          comment: null,
-          annotations: [],
-          kind: 'Class',
-          superClasses: [],
-          equivalentClasses: [],
-          disjointWith: [],
-          restrictions: [],
-          keys: [],
-          objectProperties: [],
-          dataProperties: [],
-          complementOf: [],
-          instances: []
-        };
+      const [{text:subjMan}] = recordAnonymousClassAxiom(q);
+      if (!subjMan) {
+        (state.unprocessedAxioms ||= []).push({type:'UnresolvedClassExpression', subject:s.value, predicate:p.value});
+        continue;
       }
-
+      const subjIri = ensureAnonClassForExpr(s, subjMan, true);
       const cls = state.classes[subjIri];
+      cls.anonymousClassAxiomOperand = true;
 
       if (o.termType === 'NamedNode') {
+        ensureClass(o.value);
         (cls.superClasses ||= []).push(o.value);
       } else if (o.termType === 'BlankNode') {
+        if (addDataSuperclassRestriction(subjIri,o)) continue;
         const r = parseRestriction(store, o);
         if (r) {
-          (cls.restrictions ||= []).push(r);
+          addSuperclassRestriction(cls, o, r);
         } else {
           const man = serializeClassExpressionForUI(store, o, prefixes);
           if (man) (cls.superClassExpressions ||= []).push(stripOuterParens(man));
         }
       }
+      continue;
+    }
+
+    if (p.value===RDFS+'subClassOf' && s.termType==='NamedNode' &&
+        o.termType==='BlankNode' && !isBuiltInDatatype(s.value) && !state.dataTypes?.[s.value] &&
+        routeClassExpression(q,s.value,o,'superClassExpressions')) continue;
+
+    if (p.value===RDFS+'subClassOf' && s.termType==='NamedNode' &&
+        o.termType==='BlankNode' && !state.dataTypes?.[s.value] &&
+        addDataSuperclassRestriction(s.value,o)) continue;
+
+    // A blank filler cannot be drawn as a Restriction line. Keep the full
+    // axiom on its named Class, including the qualifier of a cardinality.
+    if (p.value === RDFS + 'subClassOf' && s.termType === 'NamedNode' &&
+        o.termType === 'BlankNode' && !state.dataTypes?.[s.value] &&
+        ['someValuesFrom', 'allValuesFrom', 'onClass'].some(predicate => store.getQuads(o, namedNode(OWL + predicate), null, null)
+          .some(statement => statement.object.termType === 'BlankNode'))) {
+      const cls = ensureClass(s.value);
+      const man = serializeClassExpressionForUI(store, o, prefixes);
+      if (man) {
+        const expression = stripOuterParens(man);
+        (cls.superClassExpressions ||= []).push(expression);
+        (cls.superClassBlankExpressions ||= {})[o.value] = expression;
+      }
+      else (state.unprocessedAxioms ||= []).push({type:'UnresolvedClassExpression', subject:s.value, predicate:p.value});
       continue;
     }
 
@@ -1010,12 +1816,15 @@ function routeTriplesN3(store, state, prefixes = {}) {
 		  // Prefer restriction parsing (used for graphical restrictions/multiplicities)
 		  const r = parseRestriction(store, o);
 		  if (r) {
-			(cls.restrictions ||= []).push(r);
+			addSuperclassRestriction(cls, o, r);
 		  } else {
 			// Otherwise try full class-expression import (intersection/union/oneOf/complement/restriction-as-text)
 			const man = serializeClassExpressionForUI(store, o, prefixes);
 			if (man) (cls.superClassExpressions ||= []).push(stripOuterParens(man));
-			else     (cls.restrictions ||= []).push({ bnode: `_:${o.value}`, raw: true });
+			else {
+              (cls.restrictions ||= []).push({ bnode: `_:${o.value}`, raw: true });
+              (state.unprocessedAxioms ||= []).push({type:'UnresolvedClassExpression', subject:s.value, predicate:p.value});
+            }
 		  }
 		}
 	  }
@@ -1023,28 +1832,81 @@ function routeTriplesN3(store, state, prefixes = {}) {
 	}
 
 
-	  // Extended equivalentClass handling where SUBJECT is an anonymous class-expression bnode
-	  if (p.value === OWL + 'equivalentClass' && s.termType === 'BlankNode') {
-		  const subjIsRestriction = parseRestriction(store, s);
-		  if (subjIsRestriction) continue;
-		  const subjMan = serializeClassExpressionForUI(store, s, prefixes);
-		  if (!subjMan) continue;
-		  const subjIri = ensureAnonClassForExpr(s, subjMan);
-		  const cls = state.classes[subjIri];
+      // Assign named datatype definitions before the Class equivalence path
+      // consumes either orientation of owl:equivalentClass.
+      if (p.value===OWL+'equivalentClass' || p.value===RDFS+'range') {
+        const left = s.termType==='NamedNode' && state.dataTypes?.[s.value];
+        const right = p.value===OWL+'equivalentClass' && o.termType==='NamedNode' && state.dataTypes?.[o.value];
+        const datatype = left || right;
+        if (datatype) {
+          const range = left ? o : s;
+          if (p.value===OWL+'equivalentClass' && range.termType==='NamedNode') {
+            if (!(datatype.equivalentDatatypes ||= []).includes(range.value))
+              datatype.equivalentDatatypes.push(range.value);
+          } else {
+            recordImportedDataRange(state,datatype,'definitionExpression',
+              serializeDataRangeForUI(store,range,prefixes),p.value);
+          }
+          continue;
+        }
+      }
 
-		  if (o.termType === 'NamedNode') {
-			  (cls.equivalentClasses ||= []).push(o.value);
-		  } else if (o.termType === 'BlankNode') {
-			  const target = getComplementTargetIri(store, o);
-			  if (target) {
-				  (cls.complementOf ||= []).push(target);
-			  } else {
-				  const man = serializeClassExpressionForUI(store, o, prefixes);
-				  if (man) (cls.equivalentClassExpressions ||= []).push(stripOuterParens(man));
-			  }
-		  }
-		  continue;
-	  }
+      // Both RDF directions of EquivalentClasses(A, ObjectComplementOf(B))
+      // identify the same binary graphic. Resolve it before the anonymous
+      // expression path so reversed triples do not create an extra Class.
+      const equivalent = p.value === OWL + 'equivalentClass';
+      const disjoint = p.value === OWL + 'disjointWith';
+      const expressionField = equivalent ? 'equivalentClassExpressions' : 'disjointClassExpressions';
+      const named = s.termType === 'NamedNode' ? s : o.termType === 'NamedNode' ? o : null;
+      const expression = s.termType === 'BlankNode' ? s : o.termType === 'BlankNode' ? o : null;
+      if ((equivalent || disjoint) && named && expression &&
+          !isBuiltInDatatype(named.value) && !state.dataTypes?.[named.value] &&
+          routeClassExpression(q,named.value,expression,expressionField)) continue;
+      const direct = p.value === OWL + 'complementOf' &&
+        s.termType === 'NamedNode' && o.termType === 'NamedNode' &&
+        state.classes[s.value] && state.classes[o.value];
+      const complement = direct ? o.value :
+        equivalent && named && expression ? getComplementTargetIri(store, expression) : null;
+      if (named && complement && named.value !== complement && !isBuiltInDatatype(named.value) && !isBuiltInDatatype(complement) &&
+          !state.dataTypes?.[named.value] && !state.dataTypes?.[complement]) {
+        const left = ensureClass(named.value), right = ensureClass(complement);
+        if (left.iri !== right.iri && !left.complementOf?.includes(right.iri) &&
+            !right.complementOf?.includes(left.iri))
+          (left.complementOf ||= []).push(right.iri);
+        continue;
+      }
+
+      // In either RDF orientation these symmetric axioms belong to the
+      // named Class. A separate anonymous box would duplicate that owner.
+      if (named && expression && (equivalent || disjoint) &&
+          !isBuiltInDatatype(named.value) && !state.dataTypes?.[named.value]) {
+        const cls = ensureClass(named.value);
+        const field = expressionField;
+        const man = serializeClassExpressionForUI(store, expression, prefixes);
+        if (man) {
+          const text = stripOuterParens(man);
+          if (!(cls[field] ||= []).includes(text)) cls[field].push(text);
+        } else {
+          (state.unprocessedAxioms ||= []).push({type:'UnresolvedClassExpression', subject:named.value, predicate:p.value});
+        }
+        continue;
+      }
+
+      if ((equivalent || disjoint) &&
+          s.termType === 'BlankNode' && o.termType === 'BlankNode') {
+        const [{text:left},{text:right}] = recordAnonymousClassAxiom(q);
+        if (!left || !right) {
+          (state.unprocessedAxioms ||= []).push({type:'UnresolvedClassExpression', subject:s.value, predicate:p.value});
+          continue;
+        }
+        const source = ensureAnonClassForExpr(s, left, true);
+        const target = ensureAnonClassForExpr(o, right, true);
+        state.classes[source].anonymousClassAxiomOperand = true;
+        state.classes[target].anonymousClassAxiomOperand = true;
+        const field = equivalent ? 'equivalentClasses' : 'disjointWith';
+        if (!state.classes[source][field].includes(target)) state.classes[source][field].push(target);
+        continue;
+      }
 
 	  // Extended equivalentClass handling: capture complement-of expressions
 	  if (p.value === OWL + 'equivalentClass') {
@@ -1108,28 +1970,6 @@ function routeTriplesN3(store, state, prefixes = {}) {
 		}
 	  }
     
-    // Datatype definitions (named rdfs:Datatype) via owl:equivalentClass to a datatype expression bnode
-    if (p.value === OWL + 'equivalentClass') {
-      // :D owl:equivalentClass _:bn
-      if (s.termType === 'NamedNode' && state.dataTypes?.[s.value]) {
-        const dtb = ensureDatatype(s.value);
-        if (o.termType === 'NamedNode') {
-          (dtb.equivalentDatatypes ||= []).push(o.value);
-        } else if (o.termType === 'BlankNode') {
-          const man = serializeDataRangeForUI(store, o, prefixes);
-          if (man) dtb.definitionExpression = man;
-        }
-        continue;
-      }
-
-      // _:bn owl:equivalentClass :D
-      if (o.termType === 'NamedNode' && state.dataTypes?.[o.value] && s.termType === 'BlankNode') {
-        const dtb = ensureDatatype(o.value);
-        const man = serializeDataRangeForUI(store, s, prefixes);
-        if (man) dtb.definitionExpression = man;
-        continue;
-      }
-    }
 if ((p.value === OWL + 'equivalentClass' || p.value === OWL + 'disjointWith') &&
         s.termType === 'NamedNode' && o.termType === 'NamedNode') {
       const cls = state.classes[s.value];
@@ -1140,24 +1980,6 @@ if ((p.value === OWL + 'equivalentClass' || p.value === OWL + 'disjointWith') &&
       continue;
     }
 
-
-// DisjointWith where SUBJECT is an anonymous class-expression bnode
-if (p.value === OWL + 'disjointWith' && s.termType === 'BlankNode') {
-  const subjIsRestriction = parseRestriction(store, s);
-  if (subjIsRestriction) continue;
-  const subjMan = serializeClassExpressionForUI(store, s, prefixes);
-  if (!subjMan) continue;
-  const subjIri = ensureAnonClassForExpr(s, subjMan);
-  const cls = state.classes[subjIri];
-
-  if (o.termType === 'NamedNode') {
-    (cls.disjointWith ||= []).push(o.value);
-  } else if (o.termType === 'BlankNode') {
-    const man = serializeClassExpressionForUI(store, o, prefixes);
-    if (man) (cls.disjointClassExpressions ||= []).push(stripOuterParens(man));
-  }
-  continue;
-}
 
 // DisjointWith with anonymous class expressions: keep as Manchester text (no graph links)
 if (p.value === OWL + 'disjointWith') {
@@ -1185,11 +2007,9 @@ if (p.value === OWL + 'disjointWith') {
 	
 	// Class keys where SUBJECT is an anonymous class-expression bnode
 	if (p.value === OWL + 'hasKey' && s.termType === 'BlankNode') {
-	  const subjIsRestriction = parseRestriction(store, s);
-	  if (subjIsRestriction) continue;
 	  const subjMan = serializeClassExpressionForUI(store, s, prefixes);
 	  if (!subjMan) continue;
-	  const subjIri = ensureAnonClassForExpr(s, subjMan);
+	  const subjIri = ensureAnonClassForExpr(s, subjMan, true);
 	  const cls = state.classes[subjIri];
 
 	  const items = parseRdfList(store, o);
@@ -1324,7 +2144,7 @@ if (p.value === OWL + 'disjointWith') {
     // Property hierarchy
     if (p.value === RDFS + 'subPropertyOf' && s.termType === 'NamedNode' && o.termType === 'NamedNode') {
       const pb = propBucket(s.value);
-      if (pb) pb.superProperties.push(o.value);
+      if (pb) (pb.superProperties ??= []).push(o.value);
       continue;
     }
     if (p.value === OWL + 'equivalentProperty' && s.termType === 'NamedNode' && o.termType === 'NamedNode') {
@@ -1345,9 +2165,13 @@ if (p.value === OWL + 'disjointWith') {
       if (o.termType === 'NamedNode') {
         if (state.objectProperties[s.value]) state.objectProperties[s.value].domain.push(o.value);
         if (state.dataProperties[s.value])   state.dataProperties[s.value].domain.push(o.value);
-        if (state.annotationProperties[s.value]) state.annotationProperties[s.value].domain.push(o.value);
+        const annotationProperty = state.isAnnotationProp.has(s.value)
+          ? ensureAnnotationProperty(s.value) : null;
+        annotationProperty?.domain.push(o.value);
 
-        // ensure class exists even without explicit declaration axiom
+        // An annotation property domain is an arbitrary IRI.
+        if (annotationProperty &&
+            !state.objectProperties[s.value] && !state.dataProperties[s.value]) continue;
         const cls = ensureClass(o.value);
         if (state.isObjectProp.has(s.value)) cls.objectProperties.push(s.value);
         if (state.isDataProp.has(s.value))   cls.dataProperties.push(s.value);
@@ -1357,13 +2181,14 @@ if (p.value === OWL + 'disjointWith') {
 
       // Anonymous class-expression domain
       if (o.termType === 'BlankNode') {
+        if (state.isAnnotationProp.has(s.value) &&
+            !state.objectProperties[s.value] && !state.dataProperties[s.value]) continue;
         const man = serializeClassExpressionForUI(store, o, prefixes);
         if (man) {
           const anonIri = ensureAnonClassForExpr(o, man);
 
           if (state.objectProperties[s.value]) state.objectProperties[s.value].domain.push(anonIri);
           if (state.dataProperties[s.value])   state.dataProperties[s.value].domain.push(anonIri);
-          if (state.annotationProperties[s.value]) state.annotationProperties[s.value].domain.push(anonIri);
 
           const cls = state.classes[anonIri];
           if (cls) {
@@ -1377,26 +2202,6 @@ if (p.value === OWL + 'disjointWith') {
       continue;
     }
 	
-	// Datatype definition written as:
-	// :D a rdfs:Datatype ;
-	//    rdfs:range [ a rdfs:Datatype ; owl:oneOf ( "A" "B" ) ] .
-	if (
-	  p.value === RDFS + 'range' &&
-	  s.termType === 'NamedNode' &&
-	  state.dataTypes?.[s.value]
-	) {
-	  const dtb = ensureDatatype(s.value);
-
-	  if (o.termType === 'NamedNode') {
-		dtb.definitionExpression = datatypeIriToManchester(o.value, prefixes);
-	  } else if (o.termType === 'BlankNode') {
-		const man = serializeDataRangeForUI(store, o, prefixes);
-		if (man) dtb.definitionExpression = man;
-	  }
-
-	  continue;
-	}
-
     if (p.value === RDFS + 'range' && s.termType === 'NamedNode') {
       // ObjectProperty range: named class OR anonymous class expression
       if (state.objectProperties[s.value]) {
@@ -1418,38 +2223,13 @@ if (p.value === OWL + 'disjointWith') {
         }
       }
 	  
-	  // DatatypeProperty range can be:
-		// 1) built-in datatype
-		// 2) imported/custom datatype, e.g. n0:Gender a rdfs:Datatype
-		// 3) complex datatype expression bnode
-		if (state.dataProperties[s.value]) {
-		  if (o.termType === 'NamedNode') {
-			state.dataProperties[s.value].range.push(o.value);
-
-			if (isDatatype(o.value) || state.dataTypes?.[o.value]) {
-			  // this is a datatype, do NOT create a class
-			  ensureDatatype(o.value);
-			} else {
-			  // Fallback only for non-declared unknown ranges
-			  // You may keep this if OWLGrEd allows class-like values here,
-			  // but for normal OWL datatype properties this should rarely happen.
-			  const cls = ensureClass(o.value);
-			  cls.dataProperties.push(s.value);
-			}
-		  } else if (o.termType === 'BlankNode') {
-			const man = serializeDataRangeForUI(
-			  store, o, prefixes,
-			  $rdf, RDF, OWL, XSD,
-			  getDatatypeLocalName,
-			  iriToPrefixed
-			);
-			if (man) state.dataProperties[s.value].rangeExpression = man;
-		  }
-		}
+      // Named ranges also introduce their datatype if it is undeclared.
+      const dataProperty = state.dataProperties[s.value];
+      if (dataProperty && o.termType === 'NamedNode') ensureDatatype(o.value);
 
       // For annotation properties, range can be Class/IRI/Literal
-      if (state.annotationProperties[s.value] && o.termType === 'NamedNode') {
-        state.annotationProperties[s.value].range.push(o.value);
+      if (state.isAnnotationProp.has(s.value) && o.termType === 'NamedNode') {
+        ensureAnnotationProperty(s.value).range.push(o.value);
       }
       continue;
     }
@@ -1550,6 +2330,7 @@ if (p.value === OWL + 'disjointWith') {
         state.dataTypes?.[s.value];
       if (tgt) (tgt.annotations ||= []).push({
         p: p.value,
+        ...(o.termType === 'NamedNode' ? {iri: o.value} : {}),
         v: o.termType === 'Literal' ? o.value : o.value,
         lang: o.language,
         dt: o.datatype?.value
@@ -1589,42 +2370,34 @@ if (p.value === OWL + 'disjointWith') {
       continue;
     }
 
-	//  owl:AllDisjointClasses / owl:AllDisjointProperties / owl:AllDifferent ---
+	//  owl:AllDisjointProperties / owl:AllDifferent ---
     if (p.value === RDF + 'type' &&
-        s.termType === 'BlankNode' &&
-        o.termType === 'NamedNode' &&
-        (o.value === OWL + 'AllDisjointClasses' ||
-         o.value === OWL + 'AllDisjointProperties' ||
-         o.value === OWL + 'AllDifferent')) {
+        s.termType === 'BlankNode' && o.termType === 'NamedNode' &&
+        (o.value === OWL + 'AllDisjointProperties' || o.value === OWL + 'AllDifferent')) {
 
-      // which list predicate to use
-      const listPred =
-        (o.value === OWL + 'AllDifferent')
-          ? namedNode(OWL + 'distinctMembers')
-          : namedNode(OWL + 'members');
-
-      const head = store.getQuads(s, listPred, null, null)[0]?.object;
-      if (head) {
-        const terms = parseRdfList(store, head);
-        const iris = [];
-
-        for (const t of terms) {
-          if (t.termType === 'NamedNode') {
-            iris.push(t.value);
-
-            // For AllDifferent, make sure we treat them as individuals
-            if (o.value === OWL + 'AllDifferent') {
-              ensureIndividual(t.value);
-            }
+      // OWL 2 uses owl:members for DifferentIndividuals; OWL 1 also used
+      // owl:distinctMembers. Accept both without duplicating an equivalent
+      // group if both appear on the same AllDifferent axiom node.
+      const listPredicates = (o.value === OWL + 'AllDifferent')
+        ? [OWL + 'members', OWL + 'distinctMembers']
+        : [OWL + 'members'];
+      const seenGroupsOnAxiom = new Set();
+      for (const predIri of listPredicates) {
+        for (const { object: head } of store.getQuads(s, namedNode(predIri), null, null)) {
+          const terms = parseRdfList(store, head);
+          const iris = [];
+          for (const t of terms) {
+            if (o.value === OWL + 'AllDifferent' ? !individualTerm(t) : t.termType !== 'NamedNode') continue;
+            iris.push(termKey(t));
+            if (o.value === OWL + 'AllDifferent') ensureIndividual(termKey(t));
           }
-        }
-        if (iris.length >= 2) {
-          if (o.value === OWL + 'AllDisjointClasses') {
-            state.allDisjointClasses.push(iris);
-          } else if (o.value === OWL + 'AllDisjointProperties') {
+          if (new Set(iris).size < 2) continue;
+          const groupKey = JSON.stringify([...new Set(iris)].sort());
+          if (seenGroupsOnAxiom.has(groupKey)) continue;
+          seenGroupsOnAxiom.add(groupKey);
+          if (o.value === OWL + 'AllDisjointProperties') {
             state.allDisjointProperties.push(iris);
           } else if (o.value === OWL + 'AllDifferent') {
-
             state.allDifferent.push(iris);
           }
         }
@@ -1643,32 +2416,29 @@ if (p.value === OWL + 'disjointWith') {
 		o.termType === 'NamedNode' &&
 		o.value === OWL + 'NegativePropertyAssertion') {
 
-	  // Extract the parts from the same blank node
-	  const src = store.getQuads(s, namedNode(OWL + 'sourceIndividual'), null, null)[0]?.object;
-	  const ap  = store.getQuads(s, namedNode(OWL + 'assertionProperty'), null, null)[0]?.object;
-	  const tgtI = store.getQuads(s, namedNode(OWL + 'targetIndividual'), null, null)[0]?.object;
-	  const tgtV = store.getQuads(s, namedNode(OWL + 'targetValue'), null, null)[0]?.object;
+	  const assertion = readNegativeAssertion(store, s, q.graph);
+	  if (!assertion) continue;
+	  const {subject, predicate, object} = assertion;
+      if (!individualTerm(subject) || (object.termType !== 'Literal' && !individualTerm(object))) continue;
 
-	  // Need a named source individual and a named assertion property
-	  if (src?.termType === 'NamedNode' && ap?.termType === 'NamedNode') {
-		const srcIri = src.value;
-		const apIri  = ap.value;
-		const ind = ensureIndividual(srcIri);
-
-		if (tgtI?.termType === 'NamedNode') {
-		  // Negative OBJECT property assertion: ¬ ap(src, tgtI)
-		  ind.objFacts.push({ p: apIri, object: tgtI.value, negative: true });
-		} else if (tgtV?.termType === 'Literal') {
-		  // Negative DATA property assertion: ¬ ap(src, "lit")
-		  ind.dataFacts.push({
-			p: apIri,
-			value: tgtV.value,
-			lang: tgtV.language || null,
-			dt: tgtV.datatype?.value || null,
-			negative: true
-		  });
-		}
-	  }
+	  // Annotations stay attached to the negative axiom.
+	  const annotations = store.getQuads(s, null, null, q.graph)
+	    .filter(row => row.predicate.value === RDFS + 'comment' ||
+	      row.predicate.value === RDFS + 'label' || state.isAnnotationProp.has(row.predicate.value))
+	    .map(row => ({p: row.predicate.value, v: row.object.value,
+	      lang: row.object.language || null, dt: row.object.datatype?.value || null}));
+	  const individual = ensureIndividual(termKey(subject));
+	  const fact = {p: predicate.value, negative: true, annotations, axiomNode: '_:' + s.value};
+	  const target = individualTerm(object) ? termKey(object) :
+	    {value: object.value, lang: object.language || null, dt: object.datatype?.value || null};
+	  if (individualTerm(object)) {
+        ensureIndividual(target);
+        individual.objFacts.push({...fact, object: target});
+      }
+	  else individual.dataFacts.push({...fact, ...target});
+	  if (annotations.length) state.negativeAssertionAnnotations.push({
+	    source: termKey(subject), property: predicate.value, target, negative: true, annotations
+	  });
 	  continue;
 	}
 	const structuralPreds = new Set([
@@ -1693,15 +2463,27 @@ if (p.value === OWL + 'disjointWith') {
 	  ]);
 
 	
+    if ((p.value === OWL + 'sameAs' || p.value === OWL + 'differentFrom') &&
+        individualTerm(s) && individualTerm(o)) {
+      const person = ensureIndividual(subjectKey);
+      ensureIndividual(objectKey);
+      if (!person.objFacts.some(fact => fact.p === p.value && fact.object === objectKey)) {
+        person.objFacts.push({p:p.value, object:objectKey, negative:false});
+      }
+      const field = p.value === OWL + 'sameAs' ? 'sameAs' : 'differentFrom';
+      person[field] ||= [];
+      if (!person[field].includes(objectKey)) person[field].push(objectKey);
+      continue;
+    }
+
 	// Positive individual property assertions:
 	// :Anna :studentName "Anna" .
 	// :Anna :takes :CS .
 	if (
-	  s.termType === 'NamedNode' &&
-	  state.individuals[s.value] &&
-	  !structuralPreds.has(p.value)
+	  state.individuals[subjectKey] &&
+	  !structuralPreds.has(p.value) && !state.isAnnotationProp.has(p.value)
 	) {
-	  const ind = ensureIndividual(s.value);
+	  const ind = ensureIndividual(subjectKey);
 
 	  // Data property assertion
 	  if (o.termType === 'Literal') {
@@ -1736,7 +2518,7 @@ if (p.value === OWL + 'disjointWith') {
 	  }
 
 	  // Object property assertion
-	  if (o.termType === 'NamedNode') {
+	  if (individualTerm(o)) {
 		// If property was declared as owl:ObjectProperty, use it.
 		// If it was not declared, infer it as object property because object is NamedNode.
 		if (!state.objectProperties[p.value]) {
@@ -1761,12 +2543,12 @@ if (p.value === OWL + 'disjointWith') {
 		state.isObjectProp.add(p.value);
 
 		// Make sure target individual exists
-		ensureIndividual(o.value);
+		ensureIndividual(objectKey);
 
 		ind.objFacts ||= [];
 		ind.objFacts.push({
 		  p: p.value,
-		  object: o.value,
+		  object: objectKey,
 		  negative: false
 		});
 
@@ -1815,6 +2597,7 @@ if (p.value === OWL + 'disjointWith') {
 
 		entity.annotations.push({
 		  p: p.value,
+          ...(o.termType === 'NamedNode' ? {iri: o.value} : {}),
 		  v: o.termType === 'Literal' ? o.value : o.value,
 		  dt: o.termType === 'Literal' ? (o.datatype ? o.datatype.value : null) : undefined,
 		  lang: o.termType === 'Literal' ? (o.language || null) : undefined
@@ -1822,6 +2605,25 @@ if (p.value === OWL + 'disjointWith') {
 		continue;
 	  }
 	}
+  }
+
+  // Fill missing endpoints from asserted endpoints on named inverse properties
+  // before choosing owl:Thing. Stage the updates so property order has no effect.
+  const inverseEndpoints = [];
+  for (const property of Object.values(state.objectProperties)) {
+    if (!property.inverseOf?.length) continue;
+    for (const [endpoint, opposite] of [['domain', 'range'], ['range', 'domain']]) {
+      if (property[endpoint]?.length) continue;
+      const classes = new Set(property.inverseOf.flatMap(iri => state.objectProperties[iri]?.[opposite] ?? []));
+      if (classes.size) inverseEndpoints.push({property, endpoint, classes: [...classes]});
+    }
+  }
+  for (const {property, endpoint, classes} of inverseEndpoints) {
+    property[endpoint] = classes;
+    for (const iri of classes) {
+      const properties = ensureClass(iri).objectProperties;
+      if (!properties.includes(property.iri)) properties.push(property.iri);
+    }
   }
 
   // Default missing domains/ranges to owl:Thing only when needed
@@ -1856,6 +2658,20 @@ if (p.value === OWL + 'disjointWith') {
   // if no domain -> owl:Thing
   for (const prop of Object.values(state.dataProperties)) {
     prop.domain ||= [];
+
+    // All range axioms apply together. Keep a single named range in its
+    // original slot and use the existing expression slot for intersections.
+    const ranges = store.getObjects(namedNode(prop.iri),namedNode(RDFS+'range'),null);
+    const namedRanges = [...new Set(ranges.filter(term=>term.termType === 'NamedNode').map(term=>term.value))];
+    for (const iri of namedRanges) ensureDatatype(iri);
+    if (ranges.length && namedRanges.length === 1 && ranges.every(term=>term.termType === 'NamedNode')) {
+      prop.range = namedRanges;
+    } else if (ranges.length) {
+      const operands = ranges.map(term=>serializeDataRangeForUI(store,term,prefixes));
+      const expression = operands.every(Boolean) ? [...new Set(operands)].join(' and ') : null;
+      prop.range = [];
+      recordImportedDataRange(state,prop,'rangeExpression',expression,RDFS+'range');
+    }
 
     if (prop.domain.length === 0) {
       prop.domain.push(OWL + 'Thing');
@@ -1924,16 +2740,16 @@ if (p.value === OWL + 'disjointWith') {
   }
 }
 
-function getDatatypeLocalName(iri) {
-  if (!iri || typeof iri !== 'string') return null;
-  if (iri.startsWith(XSD)) return iri.slice(XSD.length);
-  if (iri.startsWith(RDFS)) return iri.slice(RDFS.length);
-  if (iri.startsWith(RDF)) return iri.slice(RDF.length);
-  if (iri.startsWith(OWL)) return iri.slice(OWL.length);
-  return null;
-}
+// function getDatatypeLocalName(iri) {
+  // if (!iri || typeof iri !== 'string') return null;
+  // if (iri.startsWith(XSD)) return iri.slice(XSD.length);
+  // if (iri.startsWith(RDFS)) return iri.slice(RDFS.length);
+  // if (iri.startsWith(RDF)) return iri.slice(RDF.length);
+  // if (iri.startsWith(OWL)) return iri.slice(OWL.length);
+  // return null;
+// }
 
-function formatCardinalityRange({
+/*function formatCardinalityRange({
   cardinality = null,
   minCardinality = null,
   maxCardinality = null,
@@ -1952,7 +2768,7 @@ function formatCardinalityRange({
   if (Number.isFinite(max)) return `0..${max}`;
 
   return null;
-}
+}*/
 
 function extendWithQualifierAnnotationsN3(store, structure, prefixes = {}) {
   const QUALIFIER_IRI =
@@ -2110,7 +2926,10 @@ function extendWithAnnotationsN3(store, structure) {
     OWL  + 'unionOf',
     OWL  + 'intersectionOf',
     OWL  + 'complementOf',
-    OWL  + 'oneOf'
+    RDF + 'first', RDF + 'rest',
+    ...['oneOf', 'onProperty', 'onProperties', 'someValuesFrom', 'allValuesFrom', 'hasValue', 'hasSelf',
+      'minCardinality', 'maxCardinality', 'cardinality', 'minQualifiedCardinality', 'maxQualifiedCardinality',
+      'qualifiedCardinality', 'onClass', 'onDataRange', 'members', 'distinctMembers'].map(local => OWL + local)
   ]);
 
   // Identify the ontology node (if any) and record its annotations
@@ -2124,9 +2943,15 @@ function extendWithAnnotationsN3(store, structure) {
     };
     // Traverse all triples with the ontology as subject
     for (const { predicate: p, object: o } of store.getQuads(ontologyNode, null, null, null)) {
-      if (p.value === RDF + 'type') continue; // skip owl:Ontology type triple
+      if (p.value === RDF + 'type' || p.value === OWL + 'imports') continue;
       if (p.value === RDFS + 'label' && o.termType === 'Literal') {
-        // Capture ontology label separately (avoid duplicating label)
+        // The display string remains backward-compatible; preserve full RDF literals.
+        (structure.ontology.labels ||= []).push({
+          p: RDFS + 'label',
+          v: o.value,
+          lang: o.language || null,
+          dt: o.datatype?.value || null
+        });
         structure.ontology.label = o.value;
         continue;
       }
@@ -2151,7 +2976,9 @@ function extendWithAnnotationsN3(store, structure) {
 		  structure.isAnnotationProp.add(p.value);
 	  }
       // Record the annotation on the ontology
-      const ann = { p: p.value, v: o.termType === 'Literal' ? o.value : o.value };
+      // The source inventory preserves blank-node annotation values and their triples.
+      if (o.termType === 'BlankNode') continue;
+      const ann = { p: p.value, v: o.value };
       if (o.termType === 'Literal') {
         ann.dt = o.datatype ? o.datatype.value : null;
         ann.lang = o.language || null;
@@ -2162,7 +2989,8 @@ function extendWithAnnotationsN3(store, structure) {
 
   // Helper to add an annotation entry to a structure entity
   const addAnnotation = (entity, propIri, obj) => {
-    const annotation = { p: propIri, v: obj.termType === 'Literal' ? obj.value : obj.value };
+    const annotation = { p: propIri, v: obj.termType === 'BlankNode' ? '_:' + obj.value : obj.value,
+      ...(obj.termType === 'NamedNode' ? {iri: obj.value} : {}) };
     if (obj.termType === 'Literal') {
       annotation.dt = obj.datatype ? obj.datatype.value : null;
       annotation.lang = obj.language || null;
@@ -2185,6 +3013,17 @@ function extendWithAnnotationsN3(store, structure) {
       // Get all triples for this subject
       for (const { predicate: p, object: o } of store.getQuads(subjectTerm, null, null, null)) {
         if (p.value === RDFS + 'label') continue;             // skip labels (already handled)
+        // v0.14: this second pass scans *all* entity triples, including
+        // normal ObjectProperty/DatatypeProperty assertions. Do not reclassify
+        // their predicates as AnnotationProperty definitions: e.g. :Anna
+        // :takes :Course1 must not invent annotationProperties[:takes].
+        // Explicitly declared annotation properties remain annotations.
+        const isOrdinaryPropertyAssertionV14 =
+          (structure.isObjectProp?.has(p.value) || structure.isDataProp?.has(p.value) ||
+           !!structure.objectProperties?.[p.value] || !!structure.dataProperties?.[p.value]) &&
+          !structure.isAnnotationProp?.has(p.value);
+        if (isOrdinaryPropertyAssertionV14) continue;
+
         if (structuralPreds.has(p.value)) continue;          // skip structural triples
         if (structuralPreds.has(p.value)) continue;
 
@@ -2244,10 +3083,485 @@ function getBuiltInAnnotationShortName(iri, annotationProperties) {
 }
 
 
+function objectPropertyAnnotationRows(property, annotationProperties) {
+  const annotations = property.annotations ?? [];
+  const label = RDFS + 'label';
+  const withLabel = property.label != null && !annotations.some(annotation => annotation.p === label)
+    ? [...annotations, {p: label, v: property.label}] : annotations;
+  return withLabel.flatMap(annotation => {
+    const type = getBuiltInAnnotationShortName(annotation.p, annotationProperties);
+    if (type === null || annotation.v == null) return [];
+    return [[
+      {name: 'AnnotationType', value: type},
+      {name: 'Value', value: annotation.v},
+      {name: 'Language', value: annotation.lang || ''}
+    ]];
+  });
+}
+
+// Project rendering consumes only annotation placements that have a configured
+// graphical compartment. Text-only and unsupported axiom storage is separate.
+function groupAnnotatedAxiomChains(type, pairs, records, groupRemaining) {
+  const pairKey = pair => JSON.stringify([...pair].sort());
+  const visible = new Set(pairs.map(pairKey));
+  const chains = new Map();
+  for (const record of records) {
+    if (record.type !== type || !visible.has(pairKey(record.operands))) continue;
+    const signature = JSON.stringify(record.rows.map(row=>JSON.stringify(row)).sort());
+    if (!chains.has(signature)) chains.set(signature,[]);
+    chains.get(signature).push(record.operands);
+  }
+  const grouped = new Map();
+  const used = new Set();
+  for (const edges of chains.values()) {
+    for (const members of identityComponentsV13(edges)) {
+      if (members.length < 3) continue;
+      grouped.set(pairKey(members),members);
+      for (const edge of edges) {
+        if (edge.every(member=>members.includes(member))) used.add(pairKey(edge));
+      }
+    }
+  }
+  return [...grouped.values(),...groupRemaining(pairs.filter(pair=>!used.has(pairKey(pair))))];
+}
+
+function importedGraphicalAxiomAnnotations(ontology,store,axiomStatements) {
+  const records = [];
+  const key = term => term.termType === 'BlankNode' ? '_:' + term.value : term.value;
+  const classKey = term => {
+    if (term.termType !== 'BlankNode' || ontology.classes[key(term)]) return key(term);
+    const expression = serializeClassExpressionForUI(store, term, ontology.prefixes);
+    return Object.values(ontology.classes).find(cls => cls.prefixed === '' &&
+      cls.equivalentClassExpressions?.[0] === expression?.slice(1, -1))?.iri ?? key(term);
+  };
+  const rows = annotations => annotations.flatMap(({predicate, object}) => {
+    const property = getBuiltInAnnotationShortName(predicate.value, ontology.annotationProperties) ??
+      iriToPrefixed(predicate.value, ontology.prefixes);
+    let value = object.value;
+    if (object.termType === 'NamedNode') value = '<' + value + '>';
+    else if (object.termType === 'BlankNode') value = key(object);
+    else if (object.termType !== 'Literal') return [];
+    else if (!object.language && object.datatype.value !== XSD + 'string') {
+      value = JSON.stringify(value) + '^^<' + object.datatype.value + '>';
+    } else if (!object.language && /^(?:<|_:|")/.test(value)) value = JSON.stringify(value);
+    return [[{name:'AnnotationType', value:property}, {name:'Value', value},
+      {name:'Language', value:object.language || ''}]];
+  });
+  const push = (type, operands, annotations, property) => {
+    const values = rows(annotations);
+    if (values.length) records.push({type, operands, rows:values, property});
+  };
+  const relationTypes = {
+    [RDFS + 'subClassOf']:'SubClassOf', [OWL + 'equivalentClass']:'EquivalentClasses',
+    [OWL + 'disjointWith']:'DisjointClasses', [OWL + 'sameAs']:'SameIndividual',
+    [OWL + 'differentFrom']:'DifferentIndividuals'
+  };
+  const assertionRows = (predicate, annotations) => annotations.filter(q =>
+    !legacyAssertionQualifier(ontology, predicate.value, q.predicate.value));
+  for (const {statement, graph, annotations} of axiomStatements) {
+    const {subject, predicate, object} = statement;
+    if (!store.countQuads(subject,predicate,object,graph)) continue;
+    const type = relationTypes[predicate.value];
+    if (predicate.value === OWL+'complementOf') push('ComplementOf',[classKey(subject),classKey(object)],annotations);
+    if (type === 'EquivalentClasses') {
+      for (const [owner, expression] of [[subject,object],[object,subject]]) {
+        if (expression.termType === 'BlankNode') {
+          const complement = store.getObjects(expression,namedNode(OWL+'complementOf'),graph)[0];
+          if (complement) push('ComplementOf',[classKey(owner),classKey(complement)],annotations);
+        }
+      }
+    }
+    if (type) {
+      const operand = predicate.value === OWL+'sameAs' || predicate.value === OWL+'differentFrom' ? key : classKey;
+      push(type,[operand(subject),operand(object)],annotations);
+    } else if (predicate.value === RDF+'type' && ontology.individuals[key(subject)]?.types.includes(classKey(object))) {
+      push('ClassAssertion',[key(subject),classKey(object)],annotations);
+    } else if (predicate.value === RDFS+'subPropertyOf' &&
+        ontology.objectProperties[key(subject)] && ontology.objectProperties[key(object)]) {
+      push('SubObjectPropertyOf',[key(subject),key(object)],annotations);
+    } else if (object.termType !== 'Literal' && ontology.individuals[key(subject)]?.objFacts.some(fact =>
+        !fact.negative && fact.p === predicate.value && fact.object === key(object))) {
+      push('ObjectPropertyAssertion',[key(subject),key(object)],assertionRows(predicate,annotations),predicate.value);
+    }
+  }
+  for (const {subject,object,graph} of store.getQuads(null,namedNode(RDF+'type'),null,null)) {
+    const groupTypes = {[OWL+'AllDisjointClasses']:'DisjointClasses',[OWL+'AllDifferent']:'DifferentIndividuals'};
+    const type = groupTypes[object.value];
+    if (type) {
+      const structural = [RDF+'type',OWL+'members',OWL+'distinctMembers'];
+      const annotations = store.getQuads(subject,null,null,graph).filter(q=>!structural.includes(q.predicate.value));
+      if (!annotations.length) continue;
+      for (const predicate of structural.slice(1)) {
+        for (const head of store.getObjects(subject,namedNode(predicate),graph)) {
+          const members = parseRdfList(store,head).map(type === 'DisjointClasses' ? classKey : key);
+          if (members.length > 1) push(type,members,annotations);
+        }
+      }
+    } else if (object.value === OWL+'NegativePropertyAssertion') {
+      const fact = readNegativeAssertion(store,subject,graph);
+      if (!fact || fact.object.termType === 'Literal') continue;
+      const structural = [RDF+'type',OWL+'sourceIndividual',OWL+'assertionProperty',OWL+'targetIndividual',OWL+'targetValue'];
+      const annotations = store.getQuads(subject,null,null,graph).filter(q=>!structural.includes(q.predicate.value));
+      push('NegativeObjectPropertyAssertion',[key(fact.subject),key(fact.object)],
+        assertionRows(fact.predicate,annotations),fact.predicate.value);
+    }
+  }
+  return records;
+}
+
+function legacyAssertionQualifier(ontology, property, annotation) {
+  return ((ontology.objectProperties[property] ?? ontology.dataProperties[property])?.Qualifiers ?? []).some(row =>
+    row.Property === annotation || row.Property === iriToPrefixed(annotation,ontology.prefixes));
+}
+
+function prepareImportedQualifiers(ontology, settings) {
+  const enabled = (group, source = '') => settings?.['show' + group + 'Qualifiers'] !== false &&
+    (!source || settings?.['show' + group + 'QualifiersFrom' + source] !== false);
+  if (!enabled('Property', 'Annotations')) {
+    for (const properties of [ontology.objectProperties, ontology.dataProperties]) {
+      for (const property of Object.values(properties)) property.Qualifiers = [];
+    }
+  }
+
+  const boxes = [];
+  if (!ontology.sourceRdfQuads?.length) return boxes;
+  const store = new Store(ontology.sourceRdfQuads.map(row => quad(...[
+    row.subject, row.predicate, row.object, row.graph
+  ].map(restoreRdfTerm))));
+  const prefixes = ontology.prefixes;
+  const asserted = new Map();
+
+  const qualifierCompartment = ({predicate, object}) => [
+    {name: 'Property', value: iriToPrefixed(predicate.value, prefixes)},
+    {name: 'Value', value: object.termType === 'NamedNode' ?
+      iriToPrefixed(object.value, prefixes) : object.value},
+    {name: 'Type', value: object.termType === 'NamedNode' ? 'IRI' :
+      object.language ? '@' + object.language : formatDatatypeForUI(object.datatype.value, ontology)}
+  ];
+  function collectAssertion(statement, graph, annotations, legacy = false) {
+    if (!legacy && !isPropertyAssertion(store, statement, graph)) return;
+    const {subject, predicate, object} = statement;
+    const source = subject.termType === 'BlankNode' ? '_:' + subject.value : subject.value;
+    const target = object.termType === 'BlankNode' ? '_:' + object.value : object.value;
+    const individual = ontology.individuals[source];
+    if (!individual) return;
+    const isData = object.termType === 'Literal';
+    const fact = (isData ? individual.dataFacts : individual.objFacts)?.find(f =>
+      f.negative === (legacy === 'negative') && f.p === predicate.value && (isData ?
+        f.value === object.value && (f.dt || XSD + 'string') === object.datatype.value &&
+          (f.lang || '') === object.language : f.object === target));
+    if (!fact) return;
+    const flag = 'showIndividuals' + (fact.negative ? 'Negative' : '') +
+      (isData ? 'Data' : 'Object') + 'PropertyAssertions';
+    if (settings?.[flag] === false) return;
+    const qualifiers = annotations.filter(row => ['NamedNode', 'Literal'].includes(row.object.termType) &&
+      (!legacy || legacyAssertionQualifier(ontology, predicate.value, row.predicate.value)))
+      .map(qualifierCompartment);
+    if (!qualifiers.length) return;
+
+    const signature = JSON.stringify(qualifiers);
+    const existing = asserted.get(fact) || new Set();
+    // The alternate encoding can repeat qualifiers already read from RDF 1.2.
+    // Each RDF 1.2 reifier still gets its own box, even for identical values.
+    if (legacy && existing.has(signature)) return;
+    existing.add(signature);
+    asserted.set(fact, existing);
+    fact.qualifierBox = true;
+    boxes.push({
+      source, target: isData ? null : target,
+      property: iriToPrefixed(predicate.value, prefixes), negative: fact.negative, isData,
+      value: isData ? object.value : null,
+      type: isData ? (object.language ? '@' + object.language :
+        formatDatatypeForUI(object.datatype.value, ontology)) : null,
+      qualifiers
+    });
+  }
+
+  for (const { link, statement, annotations, schema } of reifiedStatements(store, prefixes)) {
+    if (schema.length) {
+      if (!enabled('Property', 'Rdf12')) continue;
+      const {subject,predicate,object} = statement;
+      const dataProperty = ontology.dataProperties[predicate.value];
+      const bucket = ontology.objectProperties[predicate.value] || dataProperty;
+      if (!bucket || subject.termType !== 'NamedNode' || !bucket.domain.includes(subject.value)) continue;
+      const matchesRange = bucket === dataProperty && bucket.rangeExpression
+        ? store.countQuads(predicate,namedNode(RDFS+'range'),object,null) > 0
+        : object.termType === 'NamedNode' && (!bucket.range.length || bucket.range.includes(object.value));
+      if (!matchesRange) continue;
+      for (const row of schema) {
+        if (row.object.termType !== 'NamedNode') continue;
+        const property = iriToPrefixed(row.object.value, prefixes);
+        const range = store.getObjects(row.object, namedNode(RDFS + 'range'), row.graph)[0];
+        const multiplicity = formatCardinalityRange(propertyCardinality(store, row.object, row.graph));
+        const existing = bucket.Qualifiers.find(q => q.Property === property);
+        const qualifier = {Property: property,
+          Type: range ? formatDatatypeForUI(range.value, ontology) : existing?.Type || null,
+          Multiplicity: multiplicity ?? existing?.Multiplicity ?? null};
+        if (existing) Object.assign(existing, qualifier);
+        else bucket.Qualifiers.push(qualifier);
+      }
+    } else if (enabled('Assertion', 'Rdf12')) {
+      collectAssertion(statement, link.graph, annotations);
+    }
+  }
+  if (enabled('Assertion', 'Annotations')) {
+    for (const {statement, graph, annotations} of legacyAxiomStatements(store)) {
+      if (!ontology.isAnnotationProp?.has(statement.predicate.value) && isPropertyAssertion(store, statement, graph)) {
+        collectAssertion(statement, graph, annotations, true);
+      }
+    }
+    const negativeType = namedNode(OWL + 'NegativePropertyAssertion');
+    for (const row of store.getQuads(null, namedNode(RDF + 'type'), negativeType, null)) {
+      const assertion = readNegativeAssertion(store, row.subject, row.graph);
+      if (!assertion) continue;
+      const structural = new Set([RDF + 'type', ...['sourceIndividual', 'assertionProperty',
+        'targetIndividual', 'targetValue'].map(local => OWL + local)]);
+      const annotations = store.getQuads(row.subject, null, null, row.graph)
+        .filter(q => !structural.has(q.predicate.value));
+      collectAssertion(assertion, row.graph, annotations, 'negative');
+    }
+  }
+  return boxes;
+}
+
+function importedSourceStore(ontology) {
+  return new Store((ontology.sourceRdfQuads ?? []).map(row =>
+    quad(...[row.subject,row.predicate,row.object,row.graph].map(restoreRdfTerm))));
+}
+
+// Older exports repeated a list of named types as an anonymous intersection.
+// Collapse that duplicate for display only, when the RDF graph proves it.
+function redundantImportedIntersections(ontology,store,axiomStatements) {
+  const type = namedNode(RDF+'type'), intersection = namedNode(OWL+'intersectionOf');
+  const termKey = term => [term.termType,term.value];
+  const occurrenceKey = (subject,object,graph) => JSON.stringify([subject,object,graph].map(termKey));
+  const annotated = new Set(axiomStatements.filter(({statement,annotations})=>
+    statement.predicate.equals(type) && annotations.length>0).map(({statement,graph})=>
+    occurrenceKey(statement.subject,statement.object,graph)));
+  const byIndividual = new Map();
+  for (const {iri,node,targetIri} of ontology.anonymousClassAssertions ?? []) {
+    if (!targetIri || !node) continue;
+    const subject = iri.startsWith('_:') ? blankNode(iri.slice(2)) : namedNode(iri);
+    const object = blankNode(node);
+    const assertions = store.getQuads(subject,type,object,null);
+    const redundant = assertions.length>0 && assertions.every(({graph})=>{
+      if (annotated.has(occurrenceKey(subject,object,graph))) return false;
+      const heads = store.getObjects(object,intersection,graph);
+      if (heads.length!==1 || store.getQuads(object,null,null,graph).some(row=>!row.predicate.equals(intersection) &&
+          !(row.predicate.equals(type) && row.object.equals(namedNode(OWL+'Class'))))) return false;
+      const operands = readClassOperands(store,heads[0],graph);
+      return operands.length>1 && operands.every(member=>member.termType==='NamedNode' &&
+        ontology.individuals?.[iri]?.types.includes(member.value) && store.countQuads(subject,type,member,graph)>0);
+    });
+    if (!byIndividual.has(iri)) byIndividual.set(iri,new Map());
+    const types = byIndividual.get(iri);
+    // Several RDF blank nodes may resolve to the same OWLGrEd anonymous Class.
+    types.set(targetIri,redundant && types.get(targetIri)!==false);
+  }
+  return byIndividual;
+}
+
+function visibleImportedIndividualTypes(types, classes, settings, redundant) {
+  return types.filter(iri=>
+    redundant?.get(iri)!==true &&
+    !(settings?.showPropertyRestrictions===false && (classes[iri]?.hasValueOrSelf || classes[iri]?.inverseRestriction)) &&
+    !(settings?.showDataProperties===false && classes[iri]?.hasDataValue));
+}
+
+function importedIndividualClassName(types, classes, prefixes) {
+  const names = types.map(iri => {
+    const cls = classes[iri];
+    if (cls?.prefixed === '' && cls.equivalentClassExpressions?.[0]) {
+      const expression = cls.equivalentClassExpressions[0];
+      return types.length === 1 ? expression : `(${expression})`;
+    }
+    return iri.startsWith('_:') ? null : expressionEntityName(iri, prefixes);
+  });
+  if (names.length && names.every(Boolean)) return names.join(' and ');
+}
+
+function importedClassAssertionTextVisible(settings) {
+  const graph = settings?.showClasses !== false && settings?.showClassAssertionsType_graph === true;
+  return settings?.showIndividualClassAssertions !== false &&
+    (settings?.showClassAssertionsType_text !== false ||
+      (graph && settings?.showClassAssertionsGraphicsKeepText === true));
+}
+
+function importedLegacyQualifierNames(ontology) {
+  const legacyQualifiers = new Map();
+  for (const properties of [ontology.objectProperties, ontology.dataProperties]) {
+    for (const [iri, property] of Object.entries(properties)) {
+      if (!property.Qualifiers?.length) continue;
+      const names = new Set();
+      for (const qualifier of property.Qualifiers) {
+        const name = qualifier._iri ?? qualifier.Property;
+        if (typeof name !== 'string') continue;
+        if (qualifier._iri || /^(https?:\/\/|urn:)/.test(name)) {
+          names.add(name);
+          continue;
+        }
+        const colon = name.indexOf(':');
+        const prefix = colon<0?'':name.slice(0,colon);
+        const base = ontology.prefixes[prefix] || (prefix==='' ? ontology.prefixes[':'] : undefined);
+        if (base) names.add(base+name.slice(colon+1));
+      }
+      legacyQualifiers.set(iri,names);
+    }
+  }
+  return legacyQualifiers;
+}
+
+function readClassifierList(store, head) {
+  const values = [];
+  const visited = new Set();
+  const first = namedNode(RDF + 'first');
+  const rest = namedNode(RDF + 'rest');
+  while (head && !head.equals(namedNode(RDF + 'nil'))) {
+    if (head.termType !== 'BlankNode' || visited.has(head.value)) return [];
+    visited.add(head.value);
+    const items = store.getObjects(head, first, null);
+    const tails = store.getObjects(head, rest, null);
+    if (items.length !== 1 || tails.length !== 1) return [];
+    values.push(items[0]);
+    head = tails[0];
+  }
+  return head ? values : [];
+}
+
+// Read classifier patterns before the ordinary diagram preferences filter
+// individuals, class expressions, and property assertions.
+function readClassifierViews(ontology, settings) {
+  if (settings?.showAsClassifiers !== true || !ontology.sourceRdfQuads?.length) return [];
+  const store = new Store(ontology.sourceRdfQuads.map(row => quad(
+    restoreRdfTerm(row.subject), restoreRdfTerm(row.predicate), restoreRdfTerm(row.object), restoreRdfTerm(row.graph)
+  )));
+  const type = namedNode(RDF + 'type');
+  const equivalent = namedNode(OWL + 'equivalentClass');
+  const oneOf = namedNode(OWL + 'oneOf');
+  const inScheme = namedNode(SKOS + 'inScheme');
+
+  function valuesOf(iri, matches) {
+    const definitions = [...store.getObjects(iri, equivalent, null), ...store.getSubjects(equivalent, iri, null)];
+    if (definitions.length !== 1) return [];
+    const heads = store.getObjects(definitions[0], oneOf, null);
+    if (heads.length !== 1) return [];
+    const terms = readClassifierList(store, heads[0]);
+    return terms.every(matches) ? [...new Set(terms.map(term => term.value))] : [];
+  }
+
+  const differentGroups = store.getSubjects(type, namedNode(OWL + 'AllDifferent'), null)
+    .flatMap(node => ['members', 'distinctMembers'].flatMap(key =>
+      store.getObjects(node, namedNode(OWL + key), null).map(head => new Set(readClassifierList(store, head).map(t => t.value)))));
+  function isDistinct(values) {
+    if (values.length < 2) return false;
+    if (differentGroups.some(group => values.every(iri => group.has(iri)))) return true;
+    const different = namedNode(OWL + 'differentFrom');
+    return values.every((left, index) => values.slice(index + 1).every(right =>
+      store.countQuads(namedNode(left), different, namedNode(right), null) ||
+      store.countQuads(namedNode(right), different, namedNode(left), null) ||
+      differentGroups.some(group => group.has(left) && group.has(right))
+    ));
+  }
+
+  const schemes = new Map();
+  for (const scheme of store.getSubjects(type, namedNode(SKOS + 'ConceptScheme'), null)) {
+    if (scheme.termType !== 'NamedNode') continue;
+    const members = store.getSubjects(inScheme, scheme, null);
+    if (!members.length || !members.every(member => member.termType === 'NamedNode' &&
+        store.countQuads(member, type, namedNode(SKOS + 'Concept'), null))) continue;
+    schemes.set(scheme.value, members.map(t => t.value));
+  }
+
+  const views = [];
+  const pairedSchemes = new Set();
+  for (const [iri, cls] of Object.entries(ontology.classes)) {
+    const values = valuesOf(namedNode(iri), term => term.termType === 'NamedNode');
+    if (!values.length) continue;
+    const scheme = iri + 'ConceptScheme';
+    const members = schemes.get(scheme);
+    const combined = members?.length === values.length && values.every(value => members.includes(value));
+    if (combined) pairedSchemes.add(scheme);
+    const flag = combined ? 'showAsClassifiersSKOSIndividualEnumeration' : 'showAsClassifiersIndividualEnumeration';
+    if (settings.showClasses === false || settings[flag] !== true) continue;
+    // A classifier box cannot express additional OWL class axioms.
+    if (['superClasses', 'superClassExpressions', 'disjointWith', 'restrictions', 'keys', 'complementOf']
+        .some(key => cls[key]?.length)) continue;
+    views.push({iri, values, mode: combined ? 'Individual enumeration + SKOS' : 'Individual enumeration',
+      different: isDistinct(values), ...(combined ? {scheme} : {})});
+  }
+  if (settings.showAsClassifiersSKOS === true) {
+    for (const [scheme, values] of schemes) {
+      if (pairedSchemes.has(scheme)) continue;
+      views.push({iri: scheme, scheme, values, mode: 'SKOS vocabulary',
+        uses: schemeUses(store, scheme)});
+    }
+  }
+  if (settings.showAsClassifiersDataTypes === true && settings.showDataTypes !== false) {
+    for (const iri of Object.keys(ontology.dataTypes)) {
+      if (isBuiltInDatatype(iri)) continue;
+      const values = valuesOf(namedNode(iri), term => term.termType === 'Literal' &&
+        !term.language && term.datatype.value === XSD + 'string');
+      if (values.length) views.push({iri, values, mode: 'Datatype enumeration (DataOneOf)'});
+    }
+  }
+  return views;
+}
+
+function schemeUses(store, scheme) {
+  const uses = [];
+  const domainPredicate = namedNode(RDFS + 'domain');
+  const rangePredicate = namedNode(RDFS + 'range');
+  const concept = namedNode(SKOS + 'Concept');
+  const restrictionType = namedNode(OWL + 'Restriction');
+  const schemeNode = namedNode(scheme);
+  const inScheme = namedNode(SKOS + 'inScheme');
+  const object = (node, key) => store.getObjects(node, namedNode(OWL + key), null);
+  for (const {subject: domain, object: restriction} of store.getQuads(null, namedNode(RDFS + 'subClassOf'), null, null)) {
+    if (domain.termType !== 'NamedNode' || !store.countQuads(restriction, namedNode(RDF + 'type'), restrictionType, null)) continue;
+    const [property] = object(restriction, 'onProperty');
+    const [filler] = object(restriction, 'allValuesFrom');
+    if (!property || property.termType !== 'NamedNode' || !filler ||
+        !store.countQuads(property, domainPredicate, domain, null) ||
+        !store.countQuads(property, rangePredicate, concept, null)) continue;
+    const members = readClassifierList(store, object(filler, 'intersectionOf')[0]);
+    if (members.length !== 2 || !members.some(member => member.equals(concept))) continue;
+    const membership = members.find(member => !member.equals(concept));
+    if (object(membership, 'onProperty').some(p => p.equals(inScheme)) &&
+        object(membership, 'hasValue').some(value => value.equals(schemeNode))) {
+      uses.push({property: property.value, domain: domain.value, restriction: restriction.value});
+    }
+  }
+  return uses;
+}
+
 async function createOntologyStructure(ontology, importSettings){
-	
-	console.log("iiiiiiiiii", ontology)
-	
+  ontology = projectAnonymousDisjointUnions(ontology);
+  ontology = projectPropertyEquivalence(projectPropertyDisjointness(ontology).ontology).ontology;
+  ontology.classifierViews = readClassifierViews(ontology, importSettings);
+  ontology.ontology ??= {annotations: []};
+  const showAssertionQualifiers = importSettings?.showIndividuals !== false &&
+    importSettings?.showIndividualsType_object !== false &&
+    importSettings?.showAssertionQualifiers !== false;
+  const sourceStore = importedSourceStore(ontology);
+  const axiomStatements = legacyAxiomStatements(sourceStore);
+  const redundantTypes = redundantImportedIntersections(ontology,sourceStore,axiomStatements);
+  ontology.graphicalAxiomAnnotations = importedGraphicalAxiomAnnotations(ontology,sourceStore,axiomStatements);
+  const graphicalInverse = graphicalInverseRestrictions(ontology,importSettings);
+  const {unsupported, hidden} = importAxiomInventoryOptions(importSettings);
+  const legacyQualifiers = unsupported || hidden ? importedLegacyQualifierNames(ontology) : undefined;
+  ontology.qualifierAssertionBoxes = prepareImportedQualifiers(ontology,
+    {...importSettings, showAssertionQualifiers});
+  if (legacyQualifiers) {
+    ontology.importAxiomInventory = buildImportAxiomInventory(ontology, importSettings, {
+      datatypeName: getDatatypeLocalName,
+      legacyQualifiers,
+      graphicalInverse
+    });
+  } else {
+    delete ontology.importAxiomInventory;
+  }
+  delete ontology.importAxiomSpans;
+
 	let prefixes = ontology.prefixes;
 	let ontologyPrefixes = ontology.prefixes;
 	let classes = ontology.classes;
@@ -2262,6 +3576,49 @@ async function createOntologyStructure(ontology, importSettings){
 	
 
 	const dataProperties = ontology.dataProperties;
+	const classOperand = iri => {
+	  const cls = classes[iri];
+	  const expression = cls?.prefixed === '' && cls.equivalentClassExpressions?.[0];
+	  if (expression) return `(${expression})`;
+	  return iri.startsWith('_:') ? null : expressionEntityName(iri, ontologyPrefixes);
+	};
+
+  const showDisjoint = importSettings?.showClasses !== false && importSettings?.showDisjointClasses !== false;
+  const showDisjointGraph = showDisjoint && importSettings?.showDisjointClassesType_graph !== false;
+  const showDisjointText = showDisjoint && importSettings?.showDisjointClassesType_text === true;
+  const namedDisjointText = new Map();
+  if (showDisjointText) {
+    for (const [iri, cls] of Object.entries(classes)) {
+      if (!cls.prefixed) continue;
+      for (const other of cls.disjointWith) {
+        if (!classes[other]?.prefixed) continue;
+        if (!namedDisjointText.has(other)) namedDisjointText.set(other, []);
+        namedDisjointText.get(other).push(iri);
+      }
+    }
+  }
+  const disjointGroups = ontology.allDisjointClasses;
+  ontology.allDisjointClasses = [];
+  for (const members of disjointGroups) {
+    if (showDisjointGraph && importSettings?.showDisjointClassesGraphicsGroupAsBoxes !== false) {
+      ontology.allDisjointClasses.push(members);
+    } else if (showDisjointGraph) {
+      for (const [index, member] of members.entries()) {
+        for (const other of members.slice(index + 1)) disjointClasses.push([member, other]);
+      }
+    }
+    if (showDisjointText) {
+      for (const [index, member] of members.entries()) {
+        const cls = classes[member];
+        if (!cls) continue;
+        const expressions = (cls.disjointClassExpressions ||= []);
+        for (const other of members.slice(index + 1)) {
+          const operand = classOperand(other);
+          if (operand && !expressions.includes(operand)) expressions.push(operand);
+        }
+      }
+    }
+  }
 
 	// normalize multi-domain data properties BEFORE class rendering
 	if ((importSettings?.showDataProperties ?? true) === true) {
@@ -2271,11 +3628,9 @@ async function createOntologyStructure(ontology, importSettings){
 		if (Array.isArray(dp.domain) && dp.domain.length > 1) {
 		  const oldDomains = [...dp.domain];
 
-		  const classExpr = oldDomains
-			.map(domainIri => classes[domainIri]?.prefixed || iriToPrefixed(domainIri, ontologyPrefixes))
-			.filter(Boolean);
+		  const classExpr = oldDomains.map(classOperand);
 
-		  if (classExpr.length > 1) {
+		  if (classExpr.every(Boolean)) {
 			const foundUnion = findClassByEquivalentExpression(classes, classExpr, 'and');
 			const classExprString = classExpr.join(" and ");
 
@@ -2324,6 +3679,25 @@ async function createOntologyStructure(ontology, importSettings){
 	  }
 	}
 
+  const attributeMultiplicities = projectAttributeMultiplicities(ontology, importSettings);
+  for (const [iri, {multiplicity}] of attributeMultiplicities) dataProperties[iri].multiplicity = multiplicity;
+
+  // Save RDF-level source annotations independently of display preferences.
+  // The graphical annotations[] remain legacy UI compartments. This extra
+  // metadata MUST be persisted/exported by the live server to be roundtrip-safe.
+  if (ontology.ontology && Array.isArray(ontology.ontology.annotations)) {
+    ontology.ontology.sourceAnnotations ||= ontology.ontology.annotations
+      .filter(a => a && !Array.isArray(a))
+      .map(a => ({...a}));
+  }
+  for (const cls of Object.values(ontology.classes || {})) {
+    if (Array.isArray(cls.annotations)) {
+      cls.sourceAnnotations ||= cls.annotations
+        .filter(a => a && !Array.isArray(a))
+        .map(a => ({...a}));
+    }
+  }
+
   if((importSettings?.showOntoAnnotations ?? true) === true && ontology.ontology && ontology.ontology.annotations){
 	  for(let an = 0; an < ontology.ontology.annotations.length; an++){
 		  let annotation = ontology.ontology.annotations[an];
@@ -2345,168 +3719,96 @@ async function createOntologyStructure(ontology, importSettings){
 	for (const iri in classes) {
 	  const cls = classes[iri];
 
-	  if((importSettings?.showClassAnnotations ?? true) === true){
+	  if ((importSettings?.showClassAnnotations ?? true) === true) {
+		const annotations = [];
 		let firstComment = false;
-	    for(let an = 0; an < cls.annotations.length; an++){
-		  let annotation = cls.annotations[an];
-		  let annotationType = getBuiltInAnnotationShortName(annotation.p, ontology.annotationProperties);
-		  let value = annotation.v;
-		  let language = annotation.lang || "";
-		  if(value !== null && annotationType !== null){
-			if((importSettings?.showClassAnnotationsEnableSpecComments ?? true) === true && annotationType === "comment" && firstComment === false){
-				firstComment = true;
-				cls.comment = value;
-				delete cls.annotations[an];
-			} else {
-				cls.annotations[an] = [
-				  {name:"AnnotationType",value:annotationType},
-				  {name:"Value",value:value},
-				  {name:"Language",value:language},
-				]
-			}
+		for (const annotation of cls.annotations ?? []) {
+		  if (annotation?.v == null) continue;
+		  const annotationType = getBuiltInAnnotationShortName(annotation.p, ontology.annotationProperties);
+		  if (annotationType == null) continue;
+		  if ((importSettings?.showClassAnnotationsEnableSpecComments ?? true) === true && annotationType === "comment" && !firstComment) {
+			firstComment = true;
+			cls.comment = annotation.v;
+			continue;
 		  }
-	    }
+		  annotations.push([
+			{name: "AnnotationType", value: annotationType},
+			{name: "Value", value: annotation.v},
+			{name: "Language", value: annotation.lang || ""}
+		  ]);
+		}
+		cls.annotations = annotations;
 	  } else {cls.annotations = [], cls.label = null}
 	  
-	  if((importSettings?.showPropertyRestrictions ?? true) === true){
-	    for(let r = 0; r < cls.restrictions.length; r++){
-		  let restriction = cls.restrictions[r];
-		  // restriction some/only
-		  if(restriction.allValuesFrom !== null || restriction.someValuesFrom !== null){
+      const representedRestrictions = new Set();
+      if (importSettings?.showPropertyRestrictions !== false) {
+        for (const restriction of cls.restrictions) {
+          if (restriction.raw || !restriction.onProperty) continue;
+          if (restriction.inverseExpression) {
+            if (graphicalInverse.has(restriction)) restrictions.push({...restriction,subject:iri,
+              onClass:restriction.onClass || restriction.someValuesFrom || restriction.allValuesFrom});
+            else if (!(cls.superClassExpressions ||= []).includes(restriction.inverseExpression))
+              cls.superClassExpressions.push(restriction.inverseExpression);
+            continue;
+          }
+          const property = restriction.onProperty;
+          const objectProperty = ontology.objectProperties[property];
+          const dataProperty = ontology.dataProperties[property];
+          const useGraph = importSettings?.showPropertyRestrictionsGraphically !== false;
+          const rememberText = () => {
+            const text = restriction.redundantDataRangeText || restriction.fallbackExpression;
+            if (text) representedRestrictions.add(text);
+          };
+          const addFallback = () => {
+            const text = restriction.redundantDataRangeText || restriction.fallbackExpression;
+            if (text && !(cls.superClassExpressions ||= []).includes(text)) {
+              cls.superClassExpressions.push(text);
+            }
+          };
 
-			  // If this is a data-property restriction (or the filler is a datatype),
-			  // represent it as a superclass expression:  pr only integer
-			  const fillerIri = restriction.someValuesFrom || restriction.allValuesFrom;
-			  const isDataProp = !!ontology.dataProperties?.[restriction.onProperty];
-			  const fillerIsDatatype = termLooksLikeDatatypeIri(fillerIri) || !!ontology.dataTypes?.[fillerIri];
+          const filler = restriction.allValuesFrom ?? restriction.someValuesFrom;
+          if (filler !== null) {
+            if (useGraph && objectProperty && !dataProperty && classes[filler] &&
+                !(iri === filler && importSettings?.showPropertyRestrictionsGraphicallyNoLineToSelf === true)) {
+              restrictions.push({...restriction, subject: iri, onClass: filler});
+            } else {
+              addFallback();
+            }
+            continue;
+          }
 
-			  const mustBeTextExpr = isDataProp || fillerIsDatatype;
+          if (attributeMultiplicities.get(property)?.restrictions.has(restriction)) {
+            rememberText();
+            continue;
+          }
+          const multiplicity = formatCardinalityRange(restriction);
+          const target = restriction.onClass;
+          const domain = objectProperty?.domain;
+          const range = objectProperty?.range;
+          const objectMultiplicity = importSettings?.showObjectProperties !== false &&
+            importSettings?.showObjectCardinalityRestrictionsAsMultiplicity !== false &&
+            !restriction.inverse && target && domain?.length === 1 && domain[0] === iri &&
+            range?.length === 1 && range[0] === target;
+          const owner = objectMultiplicity ? objectProperty : null;
+          if (owner && multiplicity && multiplicity !== '0..*' &&
+              (!owner.multiplicity || owner.multiplicity === multiplicity)) {
+            owner.multiplicity = multiplicity;
+            rememberText();
+          } else if (multiplicity && multiplicity !== '0..*' && useGraph && objectProperty && classes[target] &&
+              (restriction.inverse ? iri === range?.[0] && target === domain?.[0] :
+                iri === domain?.[0] && target !== range?.[0]) &&
+              !(iri === target && importSettings?.showPropertyRestrictionsGraphicallyNoLineToSelf === true)) {
+            restrictions.push({...restriction, subject: iri});
+            rememberText();
+          } else {
+            addFallback();
+          }
+        }
+      }
 
-			  if(((importSettings?.showPropertyRestrictionsGraphically ?? true) === true) && !mustBeTextExpr){
-
-				  restriction["subject"] = iri;
-				  restriction["onClass"] = fillerIri;
-
-				  if(iri === restriction["onClass"] && (importSettings?.showPropertyRestrictionsGraphicallyNoLineToSelf) === true){
-
-				  } else restrictions.push(restriction);
-
-			  } else {
-				  // text expression
-				  let onPropertyTxt = restriction.onProperty;
-
-				  if(typeof ontology.objectProperties?.[onPropertyTxt] !== "undefined") onPropertyTxt = ontology.objectProperties[onPropertyTxt].prefixed;
-				  else if(typeof ontology.dataProperties?.[onPropertyTxt] !== "undefined") onPropertyTxt = ontology.dataProperties[onPropertyTxt].prefixed;
-				  else onPropertyTxt = iriToPrefixed(onPropertyTxt, ontologyPrefixes);
-
-				  let someOnly = (restriction.allValuesFrom !== null) ? "only" : "some";
-
-				  let fillerTxt = null;
-				  // class filler
-				  if(typeof ontology.classes?.[fillerIri] !== "undefined") {
-					  fillerTxt = ontology.classes[fillerIri].prefixed;
-				  } else {
-					  // datatype / data-range filler
-					  fillerTxt = formatDatatypeForUI(fillerIri, ontology);
-				  }
-
-				  let inverseStart = "";
-				  let inverseEnd = "";
-				  if(restriction.inverse === true) {
-					  inverseStart = "inverse (";
-					  inverseEnd = ")";
-				  }
-
-				  if(onPropertyTxt && someOnly && fillerTxt){
-					  cls.superClasses.push([{name: 'SuperClass', value: inverseStart + onPropertyTxt + inverseEnd + " " + someOnly + " " + fillerTxt}])
-				  }
-			  }
-
-		  } else if(restriction.hasValue !== null && (typeof ontology.dataProperties?.[restriction.onProperty] !== "undefined")){
-
-			  // Data-property hasValue restriction should be a superclass expression:
-			  //   pr value "A"   or   pr value Dog (if ontology uses individuals as values)
-			  let onPropertyTxt = restriction.onProperty;
-			  if(typeof ontology.dataProperties?.[onPropertyTxt] !== "undefined") onPropertyTxt = ontology.dataProperties[onPropertyTxt].prefixed;
-			  else onPropertyTxt = iriToPrefixed(onPropertyTxt, ontologyPrefixes);
-
-			  let valueTxt = null;
-			  if(typeof restriction.hasValue === "string"){
-				  valueTxt = iriToPrefixed(restriction.hasValue, ontologyPrefixes);
-			  } else if(restriction.hasValue && typeof restriction.hasValue === "object" && typeof restriction.hasValue.literal !== "undefined"){
-				  const lit = String(restriction.hasValue.literal);
-				  const lang = restriction.hasValue.lang;
-				  const dtIri = restriction.hasValue.dt;
-
-				  // Escape quotes minimally
-				  const esc = lit.replace(/\\/g, "\\\\").replace(/"/g, "\\\"");
-
-				  if(lang) valueTxt = `"${esc}"@${lang}`;
-				  else if(dtIri && dtIri !== (XSD + "string")) valueTxt = `"${esc}"^^${iriToPrefixed(dtIri, ontologyPrefixes)}`;
-				  else valueTxt = `"${esc}"`;
-			  }
-
-			  if(onPropertyTxt && valueTxt){
-				  cls.superClasses.push([{name: 'SuperClass', value: onPropertyTxt + " value " + valueTxt}])
-			  }
-
-		  } else {
-			  //object property cardinality
-			  if((importSettings?.showObjectCardinalityRestrictionsAsMultiplicity ?? true) === true
-			  && restriction.onClass !== null && restriction.onProperty !== null
-			  && typeof classes[restriction.onClass] !== "undefined" && typeof ontology.objectProperties[restriction.onProperty] !== "undefined"
-			  && iri === ontology.objectProperties[restriction.onProperty].domain[0] && restriction.onClass === ontology.objectProperties[restriction.onProperty].range[0]
-			  ){
-				let multiplicity = formatCardinalityRange(restriction);
-				if(multiplicity !== null){
-					ontology.objectProperties[restriction.onProperty].multiplicity = multiplicity;
-				}
-			  // data property cardinality
-			  // }else if(restriction.onDataRange !== null && restriction.onProperty !== null
-			  }else if((importSettings?.showDataCardinalityRestrictionsAsMultiplicity ?? true) === true
-			  && restriction.onProperty !== null
-			  && typeof ontology.dataProperties[restriction.onProperty] !== "undefined"
-			  && iri === ontology.dataProperties[restriction.onProperty].domain[0]
-			  ){
-				let multiplicity = formatCardinalityRange(restriction);
-				if(multiplicity !== null){
-					ontology.dataProperties[restriction.onProperty].multiplicity = multiplicity;
-				}
-			  }
-			  //restriction cardinality
-			  else if(restriction.onClass !== null && restriction.onProperty !== null
-			  && typeof classes[restriction.onClass] !== "undefined" && typeof ontology.objectProperties[restriction.onProperty] !== "undefined"
-			  && iri === ontology.objectProperties[restriction.onProperty].domain[0] && restriction.onClass !== ontology.objectProperties[restriction.onProperty].range[0]
-			  ){
-				  if((importSettings?.showPropertyRestrictionsGraphically ?? true) === true){
-					  restriction["subject"] = iri;
-					  restrictions.push(restriction);
-				  } else {
-					  //TO DO restriction to superclass expression
-				  }
-			  }
-			  //inverse restriction cardinality
-			  else if(restriction.inverse === true && restriction.onClass !== null && restriction.onProperty !== null
-			  && typeof classes[restriction.onClass] !== "undefined" && typeof ontology.objectProperties[restriction.onProperty] !== "undefined"
-			  && iri === ontology.objectProperties[restriction.onProperty].range[0] && restriction.onClass === ontology.objectProperties[restriction.onProperty].domain[0]
-			  ){
-				  if((importSettings?.showPropertyRestrictionsGraphically ?? true) === true){
-					  restriction["subject"] = iri;
-					  restrictions.push(restriction);
-				  }
-			  }
-
-		  }
-	    }
-	  }
-	  for(let r = 0; r < cls.complementOf.length; r++){
-		  let complement = {
-			  subject:iri,
-			  object:cls.complementOf[r]
-		  }
-		 complementOf.push(complement);
-
-	  }
+      if (importSettings?.showEquivalentClasses !== false && importSettings?.showEquivalentClassesType_graph !== false) {
+        for (const target of cls.complementOf) complementOf.push({subject:iri,object:target});
+      }
 
 	  ontology.complementOf = complementOf;
 	
@@ -2535,7 +3837,7 @@ async function createOntologyStructure(ontology, importSettings){
 				}
 		    }
 		  }
-		  if((importSettings?.showDataPropertiesDisjointDataProperties ?? true) === true){
+			  if((importSettings?.showDataPropertiesDisjointDataProperties ?? true) === true){
 			  for(let dc = 0; dc < dataProperty.disjointProperties.length; dc++){
 				let disjointProperty = dataProperty.disjointProperties[dc];
 				const propertyValue = ontology.dataProperties[disjointProperty]?.prefixed || iriToPrefixed(disjointProperty, ontologyPrefixes);
@@ -2566,6 +3868,7 @@ async function createOntologyStructure(ontology, importSettings){
 		  }
 		  
 		  for(let sp = 0; sp < dataProperty.Qualifiers.length; sp++){
+			  if (Array.isArray(dataProperty.Qualifiers[sp])) continue;
 			  let mult = dataProperty.Qualifiers[sp].Multiplicity;
 			  if(mult === "0..*" || mult === null) mult = "";
 			  dataProperty.Qualifiers[sp] = [
@@ -2630,7 +3933,8 @@ async function createOntologyStructure(ontology, importSettings){
 		if(dataProperty.Qualifiers.length === 0){
 		    cls.dataProperties[dp] = [
 				  {name:"Name",value:attrName},
-				  {name:"Type",value:(dataProperty.rangeExpression || formatDatatypeForUI(dataProperty.range[0], ontology)) || " "},
+				  {name:"Type",value:dataProperty.rangeExpressionIssue ? "" :
+                    (dataProperty.rangeExpression || formatDatatypeForUI(dataProperty.range[0], ontology) || "").trim()},
 				  {name:"Multiplicity",value:multiplicity},
 				  {name:"Annotation",input:annotationsInput, value:JSON.stringify(annotationsResult)},
 				  {name:"IsFunctional",value:functionalProperty},
@@ -2649,8 +3953,9 @@ async function createOntologyStructure(ontology, importSettings){
 			  let superResult = [];
 			  let disjointResult = [];
 			  let dataProperty = ontology.objectProperties[cls.objectProperties[op]];
+			  if (dataProperty.Qualifiers.length) continue;
 			  
-			  if((importSettings?.showDataPropertiesSubDataProperties ?? true) === true){
+			  if((importSettings?.showObjectPropertiesSubObjectProperties ?? true) === true){
 				for(let sc = 0; sc < dataProperty.superProperties.length; sc++){
 					let superProperty = dataProperty.superProperties[sc];
 					const propertyValue = ontology.objectProperties[superProperty]?.prefixed || iriToPrefixed(superProperty, ontologyPrefixes);
@@ -2665,7 +3970,7 @@ async function createOntologyStructure(ontology, importSettings){
 					}
 				}
 			  }
-			  if((importSettings?.showDataPropertiesDisjointDataProperties ?? true) === true){
+			  if((importSettings?.showObjectPropertiesDisjointObjectProperties ?? true) === true){
 				  for(let dc = 0; dc < dataProperty.disjointProperties.length; dc++){
 					let disjointProperty = dataProperty.disjointProperties[dc];
 					const propertyValue = ontology.objectProperties[disjointProperty]?.prefixed || iriToPrefixed(disjointProperty, ontologyPrefixes);
@@ -2680,7 +3985,7 @@ async function createOntologyStructure(ontology, importSettings){
 					}
 				  }
 			  }
-			  if((importSettings?.showDataPropertiesEquivalentDataProperties ?? true) === true){
+			  if((importSettings?.showObjectPropertiesEquivalentObjectProperties ?? true) === true){
 				  for(let ec = 0; ec < dataProperty.equivalentProperties.length; ec++){
 					let equivalentProperty = dataProperty.equivalentProperties[ec];
 					const propertyValue = ontology.objectProperties[equivalentProperty]?.prefixed || iriToPrefixed(equivalentProperty, ontologyPrefixes);
@@ -2760,70 +4065,54 @@ async function createOntologyStructure(ontology, importSettings){
 	   
       }
 
-	  if((importSettings?.showSubclasses ?? true) === true){
-	    for(let sc = 0; sc < cls.superClasses.length; sc++){
-		  let superClass = cls.superClasses[sc];
+      const relationText = target => classes[target]?.prefixed ||
+        classes[target]?.equivalentClassExpressions?.[0];
+      const definition = cls.prefixed === '' ? cls.equivalentClassExpressions?.[0] : null;
+      const rows = (field, values) => [...new Set(values.filter(Boolean))].map(value => [{name:field, value}]);
 
-		  if(classes[superClass]){
-			   if((importSettings?.showSubclassesType_graph ?? true) === true){
-				  if(!superClasses[superClass])  superClasses[superClass] = [];
-				  superClasses[superClass].push(iri)
-			   }
-			  if((importSettings?.showSubclassesType_text ?? true) === true) cls.superClasses[sc] = [{name:"SuperClass",value:classes[superClass].prefixed}]
-		  }
-	    }
-	  }
-	  ontology.superClasses = superClasses;
-	  
-	  if((importSettings?.showDisjointClasses ?? true) === true){
-	    for(let dc = 0; dc < cls.disjointWith.length; dc++){
-		  let disjointClass = cls.disjointWith[dc];
-		  if((importSettings?.showDisjointClassesType_graph ?? true) === true){  
-			  disjointClasses.push([iri, disjointClass]);
-		  }
-		  if((importSettings?.showDisjointClassesType_text ?? true) === true) {
-			cls.disjointWith[dc] = [{name:"DisjointClass",value:classes[disjointClass].prefixed}];
-			classes[disjointClass].disjointWith.push(iri);
-		  }
-		}
-	  }
+      const superclassRows = [];
+      if (importSettings?.showSubclasses !== false) {
+        for (const target of new Set(cls.superClasses)) {
+          if (!classes[target]) continue;
+          if (importSettings?.showSubclassesType_graph !== false) (superClasses[target] ||= []).push(iri);
+          if (importSettings?.showSubclassesType_text === true) superclassRows.push(relationText(target));
+        }
+        for (const expression of cls.superClassExpressions || []) {
+          if (!representedRestrictions.has(expression) && showImportedSuperExpression(expression, importSettings, cls)) {
+            superclassRows.push(expression);
+          }
+        }
+      }
+      cls.superClasses = rows('SuperClass', superclassRows);
+      ontology.superClasses = superClasses;
 
-	  if((importSettings?.showEquivalentClasses ?? true) === true){
-	    for(let ec = 0; ec < cls.equivalentClasses.length; ec++){
-		  let equivalentClass = cls.equivalentClasses[ec];
-		  if((importSettings?.showEquivalentClassesType_graph ?? true) === true){
-			equivalentClasses.push([iri, equivalentClass]);
-		  }
-		  if((importSettings?.showEquivalentClassesType_text ?? true) === true){
-			  cls.equivalentClasses[ec] = [{name:"EquivalentClass",value:classes[equivalentClass].prefixed}];
-			  classes[equivalentClass].disjointWith.push(iri);
-		  }
-	    }
-	  }
-	  
-	  //if parameter is graphical
-	  if((importSettings?.showDisjointClassesType_text ?? false) === false) cls.disjointWith = [];
-	  if((importSettings?.showEquivalentClassesType_text ?? false) === false) cls.equivalentClasses = [];
-	  if((importSettings?.showSubclassesType_text ?? false) === false) cls.superClasses = [];
-	  
-	  // Also include imported Manchester expressions for text-mode compartments (no graph links for these)
-	  if((importSettings?.showSubclasses ?? true) === true && Array.isArray(cls.superClassExpressions) && cls.superClassExpressions.length){
-		for(let i = 0; i < cls.superClassExpressions.length; i++){
-			cls.superClasses.push([{name:"SuperClass", value: cls.superClassExpressions[i]}]);
-		}
-	  }
-	  if((importSettings?.showDisjointClasses ?? true) === true && Array.isArray(cls.disjointClassExpressions) && cls.disjointClassExpressions.length){
-		for(let i = 0; i < cls.disjointClassExpressions.length; i++){
-			cls.disjointWith.push([{name:"DisjointClass", value: cls.disjointClassExpressions[i]}]);
-		}
-	  }
-	  if((importSettings?.showEquivalentClasses ?? true) === true && Array.isArray(cls.equivalentClassExpressions) && cls.equivalentClassExpressions.length){
-		for(let i = 0; i < cls.equivalentClassExpressions.length; i++){
-			cls.equivalentClasses.push([{name:"EquivalentClass", value: cls.equivalentClassExpressions[i]}]);
-		}
-	  }
+      const disjointRows = [];
+      if (showDisjoint) {
+        for (const target of new Set(cls.disjointWith)) {
+          if (!classes[target]) continue;
+          if (showDisjointGraph) disjointClasses.push([iri,target]);
+          if (showDisjointText) disjointRows.push(relationText(target));
+        }
+        for (const target of namedDisjointText.get(iri) || []) disjointRows.push(relationText(target));
+        disjointRows.push(...importedDisjointExpressions(cls,ontology,importSettings));
+      }
+      cls.disjointWith = rows('DisjointClass', disjointRows);
 
-	  
+      const equivalentRows = definition ? [definition] : [];
+      if (importSettings?.showEquivalentClasses !== false) {
+        for (const target of new Set(cls.equivalentClasses)) {
+          if (!classes[target]) continue;
+          if (importSettings?.showEquivalentClassesType_graph !== false) equivalentClasses.push([iri,target]);
+          if (importSettings?.showEquivalentClassesType_text === true) equivalentRows.push(relationText(target));
+        }
+        if (importSettings?.showEquivalentClassesType_graph === false &&
+            importSettings?.showEquivalentClassesType_text === true) {
+          equivalentRows.push(...cls.complementOf.map(classOperand).filter(Boolean).map(operand=>'not '+operand));
+        }
+        equivalentRows.push(...(cls.equivalentClassExpressions || []).filter(expression=>
+          showImportedClassExpressionRestriction(expression,importSettings,cls)));
+      }
+      cls.equivalentClasses = rows('EquivalentClass', equivalentRows);
 
 	  if((importSettings?.showKeys ?? true) === true){
 	    for(let k = 0; k < cls.keys.length; k++){
@@ -2855,21 +4144,17 @@ async function createOntologyStructure(ontology, importSettings){
 		  let chainProperties = `${result.map(item => item.input).join(' + ')}`;
 		  cls.keys[k] = [{name:"Key",input:chainProperties, value:JSON.stringify(result)}]
 	    }
-      }
+      } else cls.keys = [];
 	}
   }
   
 	const createdLinks = {};
-// uniqueUndirectedPairs
-
-	let di;
-	if((importSettings?.showDifferentIndividualsGraphicsGroupAsBoxes ?? true) === true) di = groupDisjointClasses(differentIndivids);
-	else di = uniqueUndirectedPairs(differentIndivids);
-	ontology.allDifferent = di;
-	if((importSettings?.showSameIndividualsGraphicsGroupAsBoxes ?? true) === true) sameAsIndivids = groupDisjointClasses(sameAsIndivids);
-	else sameAsIndivids = uniqueUndirectedPairs(sameAsIndivids);
-	ontology.sameAsIndivids = sameAsIndivids;
-	if((importSettings?.showEquivalentClassesGraphicsGroupAsBoxes ?? true) === true) equivalentClasses = groupDisjointClasses(equivalentClasses);
+	// v0.13: identity relations are assembled only AFTER individual objFacts
+	// have been examined. Finalizing them here yielded empty graphical sets.
+	if ((importSettings?.showEquivalentClassesGraphicsGroupAsBoxes ?? true) === true) {
+    equivalentClasses = groupAnnotatedAxiomChains('EquivalentClasses',equivalentClasses,
+      ontology.graphicalAxiomAnnotations,groupDisjointClasses);
+  }
 	else equivalentClasses = uniqueUndirectedPairs(equivalentClasses);
 	ontology.equivalentClasses = equivalentClasses;
 	let dc;
@@ -2879,37 +4164,26 @@ async function createOntologyStructure(ontology, importSettings){
 
 	// before the loop
 	const objectProperties = ontology.objectProperties;
-
-	let allDisjointProperties = ontology.allDisjointProperties;
-
-	for (let dc = 0; dc < allDisjointProperties.length; dc++) {
-	  const disjointProperties = allDisjointProperties[dc];
-	  for (let c = 0; c < disjointProperties.length; c++) {
-		for (let k = 0; k < disjointProperties.length; k++) {
-		  if(k !== c && objectProperties[disjointProperties[c]]){
-			  objectProperties[disjointProperties[c]]["disjointProperties"].push(disjointProperties[k])
-		  }
-		}
-	  }
-	}
+  ontology.graphicalSuperProperties = importSettings?.showObjectProperties !== false &&
+    importSettings?.showObjectPropertiesSubObjectProperties !== false ?
+    Object.entries(objectProperties).flatMap(([sub, property]) => property.superProperties.flatMap(sup =>
+      property.Qualifiers.length && objectProperties[sup]?.Qualifiers.length ? [[sub,sup]] : [])) : [];
 
 	const handled = new Set(); // to skip creating a second link for the inverse partner
 
 
 
 	// main loop
-  if((importSettings?.showObjectProperties ?? true) === true && importSettings?.showObjectPropertiesType_graph === true){
+  if((importSettings?.showObjectProperties ?? true) === true){
 	for (const iri in objectProperties) {
 	  if (handled.has(iri)) continue;
 
 	  const ob = objectProperties[iri];
+	  if (!ob.Qualifiers.length && importSettings?.showObjectPropertiesType_graph !== true) continue;
 	  
 	  if(ob.domain.length > 1){
-		let classExpr = [];
-		for (let c = 0; c < ob.domain.length; c++) {
-			let className = classes[ob.domain[c]].prefixed;
-			classExpr.push(className);
-		}
+		const classExpr = ob.domain.map(classOperand);
+		if (!classExpr.every(Boolean)) continue;
 		const foundUnion = findClassByEquivalentExpression(classes, classExpr, 'and');
 		let classExprString = classExpr.join(" and ");
 		if(foundUnion){
@@ -2950,11 +4224,8 @@ async function createOntologyStructure(ontology, importSettings){
 		}	
 	  }
 	  if(ob.range.length > 1){
-		let classExpr = [];
-		for (let c = 0; c < ob.range.length; c++) {
-			let className = classes[ob.range[c]].prefixed;
-			classExpr.push(className);
-		}
+		const classExpr = ob.range.map(classOperand);
+		if (!classExpr.every(Boolean)) continue;
 		const foundUnion = findClassByEquivalentExpression(classes, classExpr, 'and');
 		let classExprString = classExpr.join(" and ");
 		if(foundUnion){
@@ -3002,7 +4273,7 @@ async function createOntologyStructure(ontology, importSettings){
 	  let inv = null, collapseWithInverse = false;
 	  // showObjectPropertiesMergeInverse
 	  if((importSettings?.showObjectPropertiesMergeInverse ?? true) === true && ob.Qualifiers.length === 0){
-		  if (invIri && objectProperties[invIri]) {
+		  if (invIri && objectProperties[invIri] && !objectProperties[invIri].Qualifiers.length) {
 			inv = objectProperties[invIri];
 
 			const obD = ob.domain[0], obR = ob.range[0];
@@ -3036,17 +4307,17 @@ async function createOntologyStructure(ontology, importSettings){
 		  for(let sp = 0; sp < ob.superProperties.length; sp++){
 			ob.superProperties[sp] = [{ name: "SuperProperty", value: objectProperties[ob.superProperties[sp]]?.prefixed || iriToPrefixed(ob.superProperties[sp], ontologyPrefixes)}];
 		  }
-	  }
+	  } else ob.superProperties = [];
 	  if((importSettings?.showObjectPropertiesDisjointObjectProperties ?? true) === true){
 		  for(let dp = 0; dp < ob.disjointProperties.length; dp++){
 			ob.disjointProperties[dp] = [{ name: "DisjointProperty", value: objectProperties[ob.disjointProperties[dp]]?.prefixed || iriToPrefixed(ob.disjointProperties[dp], ontologyPrefixes)}];
 		  }
-	  }
+	  } else ob.disjointProperties = [];
 	  if((importSettings?.showObjectPropertiesEquivalentObjectProperties ?? true) === true){
 		  for(let ep = 0; ep < ob.equivalentProperties.length; ep++){
 			ob.equivalentProperties[ep] = [{ name: "EquivalentProperty", value: objectProperties[ob.equivalentProperties[ep]]?.prefixed || iriToPrefixed(ob.equivalentProperties[ep], ontologyPrefixes)}];
 		  }
-	  }
+	  } else ob.equivalentProperties = [];
 	  
 	  for(let sp = 0; sp < ob.Qualifiers.length; sp++){
 		  let mult = ob.Qualifiers[sp].Multiplicity;
@@ -3058,29 +4329,8 @@ async function createOntologyStructure(ontology, importSettings){
 	   ]
 	  }
 
-	  if((importSettings?.showObjectPropertyAnnotations ?? true) === true){
-	    for(let an = 0; an < ob.annotations.length; an++){
-		  let annotation = ob.annotations[an];
-		  let annotationType = getBuiltInAnnotationShortName(annotation.p, ontology.annotationProperties);
-		  let value = annotation.v;
-		  let language = annotation.lang || "";
-		  if(value !== null && annotationType !== null){
-			ob.annotations[an] = [
-				  {name:"AnnotationType",value:annotationType},
-				  {name:"Value",value:value},
-				  {name:"Language",value:language},
-			]
-		  }
-	    }
-		if(ob.label){
-			let annotationType = "label";
-			ob.annotations.push([
-				  {name:"AnnotationType",value:annotationType},
-				  {name:"Value",value:ob.label},
-				  {name:"Language",value:""},
-			])
-		}
-	  } else {ob.label = null; ob.annotations = [];};
+	  ob.annotations = importSettings?.showObjectPropertyAnnotations === false ? [] :
+        objectPropertyAnnotationRows(ob, ontology.annotationProperties);
 	  if((importSettings?.showObjectPropertiesPropertyChains ?? true) === true){
 	    for(let pc = 0; pc < ob.propertyChains.length; pc++){
 		  let propertyChain = ob.propertyChains[pc];
@@ -3137,46 +4387,23 @@ async function createOntologyStructure(ontology, importSettings){
 		ob.superPropertiesInv = [];
 		if((importSettings?.showObjectPropertiesSubObjectProperties ?? true) === true){
 		  for (const sp of inv.superProperties || []) {
-			ob.superPropertiesInv[sp] = [ { name: "SuperProperty", value: objectProperties[sp]?.prefixed || iriToPrefixed(sp, ontologyPrefixes) } ]
+			ob.superPropertiesInv.push([{ name: "SuperProperty", value: objectProperties[sp]?.prefixed || iriToPrefixed(sp, ontologyPrefixes) } ])
 		  }
 		}
 		ob.disjointPropertiesInv = [];
 		if((importSettings?.showObjectPropertiesDisjointObjectProperties ?? true) === true){
 		  for (const sp of inv.disjointProperties || []) {
-			ob.disjointPropertiesInv[sp] = [{ name: "DisjointProperty", value: objectProperties[sp]?.prefixed || iriToPrefixed(sp, ontologyPrefixes)}]
+			ob.disjointPropertiesInv.push([{ name: "DisjointProperty", value: objectProperties[sp]?.prefixed || iriToPrefixed(sp, ontologyPrefixes)}])
 		  }
 		}
 		ob.equivalentPropertiesInv = [];
 		if((importSettings?.showObjectPropertiesEquivalentObjectProperties ?? true) === true){
 		  for (const sp of inv.equivalentProperties || []) {
-		    ob.equivalentPropertiesInv[sp] = [{ name: "EquivalentProperty", value: objectProperties[sp]?.prefixed || iriToPrefixed(sp, ontologyPrefixes) }]
+		    ob.equivalentPropertiesInv.push([{ name: "EquivalentProperty", value: objectProperties[sp]?.prefixed || iriToPrefixed(sp, ontologyPrefixes) }])
 		  }
 		}
-		ob.annotationsInv = [];
-		if((importSettings?.showObjectPropertyAnnotations ?? true) === true){
-
-		  for(let an = 0; an < inv.annotations.length; an++){
-		    let annotation = inv.annotations[an];
-		    let annotationType = getBuiltInAnnotationShortName(annotation.p, ontology.annotationProperties);
-		    let value = annotation.v;
-		    let language = annotation.lang || "";
-		    if(value !== null && annotationType !== null){
-			  ob.annotationsInv.push([
-				  {name:"AnnotationType",value:annotationType},
-				  {name:"Value",value:value},
-				  {name:"Language",value:language},
-				])
-		    }
-	      }
-		  if(inv.label){
-			let annotationType = "label";
-			ob.annotationsInv.push([
-				  {name:"AnnotationType",value:annotationType},
-				  {name:"Value",value:inv.label},
-				  {name:"Language",value:""},
-			])
-		  }
-		}  else {ob.label = null; ob.annotations = [];}
+		ob.annotationsInv = importSettings?.showObjectPropertyAnnotations === false ? [] :
+          objectPropertyAnnotationRows(inv, ontology.annotationProperties);
 		ob.propertyChainsInv = [];
 		if((importSettings?.showObjectPropertiesPropertyChains ?? true) === true){
 			for(let pc = 0; pc < inv.propertyChains.length; pc++){
@@ -3225,21 +4452,15 @@ async function createOntologyStructure(ontology, importSettings){
 		  const individ = individuals[iri];
 		  
 		  // if((importSettings?.showIndividualsType_object ?? true) === true || individ.types.length > 1){
-		  if((importSettings?.showIndividualsType_object ?? true) === true){
+		  if(iri.startsWith('_:') || (importSettings?.showIndividualsType_object ?? true) === true){
 			  
 			  if((importSettings?.showIndividualClassAssertions ?? true) === true){
-				if(individ.types.length === 1) {
-					if((importSettings?.showClassAssertionsType_text ?? true) === true || importSettings?.showClassAssertionsGraphicsKeepText === true) {
-					  const className = ontology.classes[individ.types[0]]?.prefixed || iriToPrefixed(individ.types[0], ontology.prefixes);
-					  if(!className.startsWith("_:")) individ.className = className;
-					} 
-					if(importSettings?.showClassAssertionsType_graph === true){
-					  individ.classID = [];
-					  individ.classID.push(individ.types[0]);
-					}
-				} else if(individ.types.length > 1){
-					individ.classID = individ.types;
-				}
+                const graph = importSettings?.showClasses !== false && importSettings?.showClassAssertionsType_graph === true;
+                const types = visibleImportedIndividualTypes(individ.types, classes, importSettings,redundantTypes.get(iri));
+                if (graph) individ.classID = types;
+                if (importedClassAssertionTextVisible(importSettings)) {
+                  individ.className = importedIndividualClassName(types, classes, ontology.prefixes);
+                }
 			  }
 			 if((importSettings?.showIndividualAnnotations ?? true) === true){
 			   for(let an = 0; an < individ.annotations.length; an++){
@@ -3263,10 +4484,10 @@ async function createOntologyStructure(ontology, importSettings){
 			 individ.sameIndividuals = [];
 			 for(let df = 0; df < dataFacts.length; df++){
 				let dataFact = dataFacts[df];
+				if (dataFact.qualifierBox) continue;
 				let dp = ontology.dataProperties[dataFact.p]?.prefixed || iriToPrefixed(dataFact.p, ontologyPrefixes);
-				let t = getDatatypeLocalName(dataFact.dt);
+				let t = dataFact.lang ? `@${dataFact.lang}` : getDatatypeLocalName(dataFact.dt);
 				let value = dataFact.value;
-				let lang = dataFact.lang;
 				let negative = dataFact.negative
 
 				if(dp || value){
@@ -3275,7 +4496,7 @@ async function createOntologyStructure(ontology, importSettings){
 					   {name:"Property",value:dp},
 					   {name:"Value",value:value},
 						{name:"Type",value:t}])
-					} else if((importSettings?.showIndividualsNegativeDataPropertyAssertions ?? true) === true) {
+					} else if(negative && (importSettings?.showIndividualsNegativeDataPropertyAssertions ?? true) === true) {
 						individ.negativeDataPropertyAssertions.push([
 					   {name:"Property",value:dp},
 					   {name:"Value",value:value},
@@ -3286,27 +4507,32 @@ async function createOntologyStructure(ontology, importSettings){
 			 let objFacts = individ.objFacts;
 			 for(let df = 0; df < objFacts.length; df++){
 				let objFact = objFacts[df];
+				if (objFact.qualifierBox && !ontology.graphicalAxiomAnnotations.some(record =>
+                  record.type === (objFact.negative ? 'NegativeObjectPropertyAssertion' : 'ObjectPropertyAssertion') &&
+                  record.property === objFact.p && record.operands[0] === iri && record.operands[1] === objFact.object)) continue;
 				let op = objFact.p;
 				let ontologyPrefixes = ontology.prefixes;
 				let ob = individuals[objFact.object]?.prefixed || iriToPrefixed(objFact.object, ontologyPrefixes);
 				if(op || ob){
 
-					if(op === "http://www.w3.org/2002/07/owl#differentFrom" && (importSettings?.showDifferentIndividuals ?? true) === true){
+					if(op === OWL + 'differentFrom'){
+						if (importSettings?.showDifferentIndividuals === false) continue;
 						if((importSettings?.showDifferentIndividualsType_graph ?? true) === true){
-							differentIndivids.push([ob, iri]);
+							differentIndivids.push([objFact.object, iri]);
 						}
 						if((importSettings?.showDifferentIndividualsType_text ?? true) === true){
 							individ.differentIndividuals.push([
 								{name:"Individual",value:ob}])
 						}
-					} else if(op === "http://www.w3.org/2002/07/owl#sameAs" && (importSettings?.showSameIndividuals ?? true) === true){
+					} else if(op === OWL + 'sameAs'){
+						if (importSettings?.showSameIndividuals === false) continue;
 						if((importSettings?.showSameIndividualsType_graph ?? true) === true){
-							sameAsIndivids.push([ob, iri]);
+							sameAsIndivids.push([objFact.object, iri]);
 						}
 						if((importSettings?.showSameIndividualsType_text ?? true) === true){
 						  individ.sameIndividuals.push([
 							{name:"Individual",value:ob}])
-							indiv.setHorizontalLine("HorizontalLine11");
+							// Horizontal line belongs to the UI element, not the DTO.
 						}
 					} else {
 						let prefixedOP = ontology.objectProperties[op]?.prefixed || iriToPrefixed(op, ontologyPrefixes);
@@ -3324,6 +4550,7 @@ async function createOntologyStructure(ontology, importSettings){
 			for(let c = 0; c < individ.types.length; c++){
 			
 				const classObject = ontology.classes[individ.types[c]];
+				if (!classObject) continue;
 				if(!classObject.individuals)classObject.individuals = [];
 				let classInstances = classObject.individuals;
 				let classInstanceList = [];
@@ -3339,6 +4566,7 @@ async function createOntologyStructure(ontology, importSettings){
 			let objFacts = individ.objFacts;
 			 for(let df = 0; df < objFacts.length; df++){
 				let objFact = objFacts[df];
+				if (objFact.qualifierBox) continue;
 				let op = objFact.p;
 				let ontologyPrefixes = ontology.prefixes;
 				let ob = individuals[objFact.object]?.prefixed || iriToPrefixed(objFact.object, ontologyPrefixes);
@@ -3389,6 +4617,7 @@ async function createOntologyStructure(ontology, importSettings){
 			 let objFacts = individ.objFacts;
 			 for(let df = 0; df < objFacts.length; df++){
 				let objFact = objFacts[df];
+				if (objFact.qualifierBox) continue;
 				let op = objFact.p;
 				let ontologyPrefixes = ontology.prefixes;
 				let ob = individuals[objFact.object]?.prefixed || iriToPrefixed(objFact.object, ontologyPrefixes);
@@ -3412,15 +4641,38 @@ async function createOntologyStructure(ontology, importSettings){
 		  }
 		}
 		if(importSettings?.showSameIndividualsType_class_list  === true || importSettings?.showSameIndividualsType_object_list  === true ){
-			ontology.individuals = {}
+			ontology.individuals = Object.fromEntries(Object.entries(individuals).filter(([iri]) => iri.startsWith('_:')));
 		}
 		ontology.objectPropertyAssertions = objectPropertyAssertions;
 	} else {ontology.individuals = {}}
-		
-	if((importSettings?.showDataTypes ?? true) === true){
-		
+
+	// v0.13: OWL identity pairs were collected inside the individual loop.
+	// Keep explicit owl:AllDifferent lists even when graph display is disabled.
+	const importedAllDifferentV13 = Array.isArray(ontology.allDifferent)
+	  ? ontology.allDifferent.filter(g => Array.isArray(g) && new Set(g).size >= 2).map(g => [...new Set(g)])
+	  : [];
+	const pairsDifferentV13 = (importSettings?.showDifferentIndividualsGraphicsGroupAsBoxes ?? true)
+	  ? groupDisjointClasses(differentIndivids) : uniqueUndirectedPairs(differentIndivids);
+	const seenDifferentV13 = new Set(importedAllDifferentV13.map(g => JSON.stringify([...g].sort())));
+	for (const group of pairsDifferentV13) {
+	  const key = JSON.stringify([...new Set(group)].sort());
+	  if (!seenDifferentV13.has(key)) {
+	    importedAllDifferentV13.push(group); seenDifferentV13.add(key);
+	  }
+	}
+	ontology.allDifferent = importedAllDifferentV13;
+	// owl:sameAs is transitive. In grouped-box mode, connected components
+	// represent equivalence classes even when the input only has A=B, B=C.
+	ontology.sameAsIndivids = (importSettings?.showSameIndividualsGraphicsGroupAsBoxes ?? true)
+	  ? groupAnnotatedAxiomChains('SameIndividual',sameAsIndivids,ontology.graphicalAxiomAnnotations,identityComponentsV13)
+    : uniqueUndirectedPairs(sameAsIndivids);
+
+	if ((importSettings?.showDataTypes ?? true) === true) {
+	  for (const dt of Object.values(ontology.dataTypes)) {
+	    dt.definitionExpression = buildDatatypeDefinitionForUI(dt,ontology);
+	  }
 	} else {
-		ontology.dataTypes = {};
+	  ontology.dataTypes = {};
 	}
 	
 	if((importSettings?.showAnnotationPropertyDefs ?? true) === true){
@@ -3428,20 +4680,35 @@ async function createOntologyStructure(ontology, importSettings){
 	} else {
 		ontology.annotationProperties = {};
 	}
-	console.log("ontology", ontology)
+  const visibleAnonymousOperands = new Set([
+    ...Object.keys(superClasses), ...Object.values(superClasses).flat(),
+    ...ontology.equivalentClasses.flat(), ...ontology.allDisjointClasses.flat(),
+    ...restrictions.flatMap(item => [item.subject, item.onClass]),
+    ...complementOf.flatMap(item => [item.subject, item.object]),
+    ...Object.values(ontology.individuals).flatMap(individual => individual.classID || []),
+    ...Object.keys(ontology.individualList)
+  ]);
+  for (const property of [...Object.values(ontology.objectProperties), ...Object.values(ontology.dataProperties)]) {
+    for (const iri of [...(property.domain || []), ...(property.range || [])]) visibleAnonymousOperands.add(iri);
+  }
+  for (const [iri, cls] of Object.entries(classes)) {
+    if (cls.classAxiomOperandOnly && !visibleAnonymousOperands.has(iri) &&
+        !cls.superClasses.length && !cls.disjointWith.length && cls.equivalentClasses.length <= 1 &&
+        !cls.keys.length && !cls.annotations.length) delete classes[iri];
+  }
 	return ontology;
 }
 
-async function getImportParameters(){
+async function getImportParameters(projectId = Session.get("activeProject")){
   try {
-	const proj = await Projects.findOneAsync({ _id: Session.get("activeProject") });
+	const proj = await Projects.findOneAsync({ _id: projectId });
     // const res = await fetch("/OWLGrEd_ImportSettings/ontology-loading-preferences.json", {
       // cache: "no-store",
     // });
     // if (!res.ok) throw new Error("HTTP " + res.status);
     const jsonString = proj?.OWLGrEdimportParameters;
 	const json = JSON.parse(jsonString);
-    return json;
+    return json && typeof json === 'object' && !Array.isArray(json) ? json : {};
   } catch (err) {
     console.error("Failed to load ontology loading preferences", err);
     return {};
@@ -3449,6 +4716,9 @@ async function getImportParameters(){
 }
 
 async function visualizeOntology(ontology, importSettings){
+  const graphicalInverse = graphicalInverseRestrictions(ontology,importSettings);
+  ontology = projectAnonymousDisjointUnions(ontology);
+  ontology = projectPropertyEquivalence(projectPropertyDisjointness(ontology).ontology).ontology;
     	
 	// console.log("OOOOOO", ontology, importSettings)
 	let prefixes = ontology.prefixes;
@@ -3476,6 +4746,12 @@ async function visualizeOntology(ontology, importSettings){
 	let x = 300;
 	let y = 300;
 	
+  const attributeMultiplicities = projectAttributeMultiplicities(ontology, importSettings);
+  for (const [iri, {multiplicity}] of attributeMultiplicities) ontology.dataProperties[iri].multiplicity = multiplicity;
+  const representedAttributeText = new Set([...attributeMultiplicities.values()]
+    .flatMap(({classIri,restrictions}) => [...restrictions].map(restriction =>
+      JSON.stringify([classIri, restriction.redundantDataRangeText || restriction.fallbackExpression]))));
+
   if((importSettings?.showClasses ?? true) === true){
 	for (const iri in classes) {
 	  const cls = classes[iri];
@@ -3518,6 +4794,17 @@ async function visualizeOntology(ontology, importSettings){
 		for (const restriction of (cls.restrictions || [])) {
 		  // parseRestriction() may also leave { bnode, raw: true } placeholders.
 		  if (!restriction || restriction.raw === true) continue;
+          if (restriction.inverseExpression) {
+            if (graphicalInverse.has(restriction)) restrictions.push({...restriction,subject:iri,
+              onClass:restriction.onClass || restriction.someValuesFrom || restriction.allValuesFrom});
+            else if (importSettings?.showSubclasses!==false) {
+              await cl.addCompartmentSubCompartments2('SuperClasses', [
+                {name:'SuperClass',value:restriction.inverseExpression}
+              ]);
+              hasTextualRestrictions = true;
+            }
+            continue;
+          }
 
 		  const propertyIri = restriction.onProperty;
 		  const objectProperty = ontology.objectProperties?.[propertyIri];
@@ -3605,12 +4892,7 @@ async function visualizeOntology(ontology, importSettings){
 			continue;
 		  }
 
-		  if ((importSettings?.showDataCardinalityRestrictionsAsMultiplicity ?? true) === true &&
-			dataProperty && iri === dataProperty.domain?.[0]) {
-			const multiplicity = formatCardinalityRange(restriction);
-			if (multiplicity != null) dataProperty.multiplicity = multiplicity;
-			continue;
-		  }
+          if (dataProperty && restriction.redundantDataRangeText) continue;
 
 		  // 4. Cardinality to another class -> graphical Restriction line.
 		  if (hasNamedClass && objectProperty && iri === domain && targetClass !== range) {
@@ -3748,7 +5030,8 @@ async function visualizeOntology(ontology, importSettings){
 		  let attrName = dataProperty.prefixed || " ";
 		  await cl.addCompartmentSubCompartments2("Attributes",[
 				  {name:"Name",value:attrName},
-				  {name:"Type",value:(dataProperty.rangeExpression || formatDatatypeForUI(dataProperty.range[0], ontology)) || " "},
+				  {name:"Type",value:dataProperty.rangeExpressionIssue ? "" :
+                    (dataProperty.rangeExpression || formatDatatypeForUI(dataProperty.range[0], ontology) || "").trim()},
 				  {name:"Multiplicity",value:multiplicity},
 				  {name:"Annotation",input:annotationsInput, value:JSON.stringify(annotationsResult)},
 				  {name:"IsFunctional",value:functionalProperty},
@@ -3759,7 +5042,7 @@ async function visualizeOntology(ontology, importSettings){
 
 		  // await cl.addCompartmentSubCompartments2("Attributes",[
 				  // {name:"Name",value:attrName},
-				  // {name:"Type",value:(dataProperty.rangeExpression || formatDatatypeForUI(dataProperty.range[0], ontology)) || " "},
+				  // {name:"Type",value:((dataProperty.rangeExpressionIssue ? null : dataProperty.rangeExpression || formatDatatypeForUI(dataProperty.range[0], ontology))) || " "},
 				  // {name:"Multiplicity",value:multiplicity},
 				  // {name:"Annotation",input:"", value:"[]"},
 				  // {name:"IsFunctional",value:functionalProperty},
@@ -3826,22 +5109,30 @@ async function visualizeOntology(ontology, importSettings){
 	  
 	  
 	  // Also include imported Manchester expressions for text-mode compartments (no graph links for these)
-	  if((importSettings?.showSubclasses ?? true) === true && Array.isArray(cls.superClassExpressions) && cls.superClassExpressions.length){
+	  if(Array.isArray(cls.superClassExpressions) && cls.superClassExpressions.length){
 		for(let i = 0; i < cls.superClassExpressions.length; i++){
-			await cl.addCompartmentSubCompartments2("SuperClasses",[
-			{name:"SuperClass",value: cls.superClassExpressions[i]}])
+			const expression = cls.superClassExpressions[i];
+			if (!representedAttributeText.has(JSON.stringify([iri,expression])) &&
+                showImportedSuperExpression(expression, importSettings, cls)) {
+			  await cl.addCompartmentSubCompartments2("SuperClasses",[{name:"SuperClass",value:expression}]);
+			  await cl.setHorizontalLine("HorizontalLine3");
+			}
 		}
 	  }
-	  if((importSettings?.showDisjointClasses ?? true) === true && Array.isArray(cls.disjointClassExpressions) && cls.disjointClassExpressions.length){
-		for(let i = 0; i < cls.disjointClassExpressions.length; i++){
+	  if((importSettings?.showDisjointClasses ?? true) === true){
+		for (const expression of importedDisjointExpressions(cls,ontology,importSettings)) {
 			await cl.addCompartmentSubCompartments2("DisjointClasses",[
-				  {name:"DisjointClass",value:cls.disjointClassExpressions[i]}])
+				  {name:"DisjointClass",value:expression}])
+			await cl.setHorizontalLine("HorizontalLine4");
 		}
 	  }
 	  if((importSettings?.showEquivalentClasses ?? true) === true && Array.isArray(cls.equivalentClassExpressions) && cls.equivalentClassExpressions.length){
 		for(let i = 0; i < cls.equivalentClassExpressions.length; i++){
+            const expression = cls.equivalentClassExpressions[i];
+            if (!showImportedClassExpressionRestriction(expression,importSettings,cls)) continue;
 			await cl.addCompartmentSubCompartments2("EquivalentClasses",[
-				  {name:"EquivalentClass",value:cls.equivalentClassExpressions[i]}])
+				  {name:"EquivalentClass",value:expression}])
+			await cl.setHorizontalLine("HorizontalLine2");
 		}
 	  }
 	  
@@ -3919,19 +5210,6 @@ async function visualizeOntology(ontology, importSettings){
 
 	// before the loop
 	const objectProperties = ontology.objectProperties;
-
-	let allDisjointProperties = ontology.allDisjointProperties;
-
-	for (let dc = 0; dc < allDisjointProperties.length; dc++) {
-	  const disjointProperties = allDisjointProperties[dc];
-	  for (let c = 0; c < disjointProperties.length; c++) {
-		for (let k = 0; k < disjointProperties.length; k++) {
-		  if(k !== c && objectProperties[disjointProperties[c]]){
-			  objectProperties[disjointProperties[c]]["disjointProperties"].push(disjointProperties[k])
-		  }
-		}
-	  }
-	}
 
 
 
@@ -4042,30 +5320,12 @@ async function visualizeOntology(ontology, importSettings){
 		  }
 	  }
 	  
-	  if((importSettings?.showObjectPropertyAnnotations ?? true) === true){
-		   if(ob.label){
-			  await cl.addCompartmentSubCompartments2("Annotation",[
-					  {name:"AnnotationType",value:"label"},
-					  {name:"Value",value:ob.label},
-					  {name:"Language",value:""},
-					])
-		  }
+	  if (importSettings?.showObjectPropertyAnnotations !== false) {
+        for (const row of objectPropertyAnnotationRows(ob, ontology.annotationProperties)) {
+          await cl.addCompartmentSubCompartments2('Annotation', row);
+        }
+      }
 
-		  for(let an = 0; an < ob.annotations.length; an++){
-			  let annotation = ob.annotations[an];
-			  let annotationType = getBuiltInAnnotationShortName(annotation.p, ontology.annotationProperties);
-			  let value = annotation.v;
-			  let language = annotation.lang || "";
-			  if(value !== null && annotationType !== null){
-				await cl.addCompartmentSubCompartments2("Annotation",[
-					  {name:"AnnotationType",value:annotationType},
-					  {name:"Value",value:value},
-					  {name:"Language",value:language},
-					])
-			  }
-		  }
-	  }
-	
 	  if((importSettings?.showObjectPropertiesPropertyChains ?? true) === true){
 	    for(let pc = 0; pc < ob.propertyChains.length; pc++){
 		  let propertyChain = ob.propertyChains[pc];
@@ -4132,28 +5392,11 @@ async function visualizeOntology(ontology, importSettings){
 		  ]);
 		}
 	  }
-	  if((importSettings?.showObjectPropertyAnnotations ?? true) === true){
-		if(inv.label){
-		  await cl.addCompartmentSubCompartments2("AnnotationInv",[
-				  {name:"AnnotationType",value:"label"},
-				  {name:"Value",value:inv.label},
-				  {name:"Language",value:""},
-				])
-	    }
-		for(let an = 0; an < inv.annotations.length; an++){
-		  let annotation = inv.annotations[an];
-		  let annotationType = getBuiltInAnnotationShortName(annotation.p, ontology.annotationProperties);
-		  let value = annotation.v;
-		  let language = annotation.lang || "";
-		  if(value !== null && annotationType !== null){
-			await cl.addCompartmentSubCompartments2("AnnotationInv",[
-				  {name:"AnnotationType",value:annotationType},
-				  {name:"Value",value:value},
-				  {name:"Language",value:language},
-				])
-		  }
-	    }
-	 }
+	  if (importSettings?.showObjectPropertyAnnotations !== false) {
+        for (const row of objectPropertyAnnotationRows(inv, ontology.annotationProperties)) {
+          await cl.addCompartmentSubCompartments2('AnnotationInv', row);
+        }
+      }
 	 if((importSettings?.showObjectPropertiesPropertyChains ?? true) === true){
 		for(let pc = 0; pc < inv.propertyChains.length; pc++){
 		  let propertyChain = inv.propertyChains[pc];
@@ -4251,6 +5494,7 @@ async function visualizeOntology(ontology, importSettings){
 		  const locLink = [x+50, y+150, x+50, y+350];
 		  let object;
 		  let cl = await Create_New_OWLGrEd_Element(locLink, "ComplementOf", true, createdClasses[ob.subject], createdClasses[ob.object])
+		  await cl.setCompartmentValue("Label", "<<complementOf>>", "<<complementOf>>");
 		  createdLinks[iri] = cl;
 		}
 	}
@@ -4262,18 +5506,17 @@ async function visualizeOntology(ontology, importSettings){
   if((importSettings?.showIndividuals ?? true) === true){
 	for (const iri in individuals) {
 	  const individ = individuals[iri];
-	  if((importSettings?.showIndividualsType_object ?? true) === true){
+	  if(iri.startsWith('_:') || (importSettings?.showIndividualsType_object ?? true) === true){
 		  newPosition = { height: 150, width: 150, x: x, y: y};
 		  y = y + 20;
 		  let indiv = await Create_New_OWLGrEd_Element(newPosition, "Object", false)
 		  indiv.setCompartmentValue("Name", individ.prefixed, individ.prefixed)
 		  createdClasses[iri] = indiv;
-		  if((importSettings?.showIndividualClassAssertions ?? true) === true){
-			  if(individ.types.length === 1) {
-				const className = ontology.classes[individ.types[0]]?.prefixed || iriToPrefixed(individ.types[0], ontology.prefixes)
-				indiv.setCompartmentValue("ClassName", className, ": "+className)
-			  }
-		  }
+          if (importedClassAssertionTextVisible(importSettings)) {
+            const types = visibleImportedIndividualTypes(individ.types, ontology.classes, importSettings);
+            const className = importedIndividualClassName(types, ontology.classes, ontology.prefixes);
+            if (className) await indiv.setCompartmentValue("ClassName", className, ": " + className);
+          }
 		  if((importSettings?.showIndividualAnnotations ?? true) === true){
 			  if(individ.label){
 				  await indiv.addCompartmentSubCompartments2("Annotation",[
@@ -4300,7 +5543,7 @@ async function visualizeOntology(ontology, importSettings){
 		 for(let df = 0; df < dataFacts.length; df++){
 			let dataFact = dataFacts[df];
 			let dp = ontology.dataProperties[dataFact.p]?.prefixed || iriToPrefixed(dataFact.p, ontologyPrefixes);
-			let t = getDatatypeLocalName(dataFact.dt);
+			let t = dataFact.lang ? `@${dataFact.lang}` : getDatatypeLocalName(dataFact.dt);
 			let value = dataFact.value;
 			let lang = dataFact.lang;
 			let negative = dataFact.negative
@@ -4403,17 +5646,19 @@ async function visualizeOntology(ontology, importSettings){
 		  annotProp.setCompartmentValue("Name", annotationProperty.prefixed, annotationProperty.prefixed)
 		  createdClasses[iri] = annotProp;
 		  let ontologyPrefixes = ontology.prefixes;
-		  if(annotationProperty.domain.length === 1){
-			let domain = ontology.classes[annotationProperty.domain[0]]?.prefixed || iriToPrefixed(annotationProperty.domain[0], ontologyPrefixes);
-			annotProp.setCompartmentValue("Domain", domain, "Domain: " + domain)
-		  }
-		  if(annotationProperty.range.length === 1){
-			if(typeof ontology.classes[annotationProperty.range[0]] !== "undefined") annotProp.setCompartmentValue("Range", ontology.classes[annotationProperty.range[0]].prefixed, "Range: " + ontology.classes[annotationProperty.range[0]].prefixed)
-			else {
-				let rangeType = getDatatypeLocalName(annotationProperty.range[0]) || iriToPrefixed(annotationProperty.range[0], ontologyPrefixes) ;
-				annotProp.setCompartmentValue("Range", rangeType, "Range: " + rangeType)
-			}
-		  }
+          for (const [field, values] of [['Domain', annotationProperty.domain], ['Range', annotationProperty.range]]) {
+            const type = await CompartmentTypes.findOneAsync({name: field, elementTypeId: annotProp.obj.elementTypeId});
+            if (!type) continue;
+            const names = [...new Set(values ?? [])]
+              .map(endpoint => annotationPropertyEndpointName(endpoint, field, ontologyPrefixes)).filter(Boolean);
+            if (type.inputType?.templateName === 'multiField') {
+              for (const name of names) {
+                await annotProp.addCompartmentSubCompartments2(field, [{name: field, value: name}]);
+              }
+            } else if (names.length === 1) {
+              await annotProp.setCompartmentValue(field, names[0], field + ': ' + names[0]);
+            }
+          }
 
 		  for (const sp of annotationProperty.superProperties || []) {
 			  await annotProp.addCompartmentSubCompartments2("SuperProperties", [
@@ -4439,7 +5684,7 @@ async function visualizeOntology(ontology, importSettings){
 			  let annotationType = getBuiltInAnnotationShortName(annotation.p, ontology.annotationProperties);
 			  let value = annotation.v;
 			  let language = annotation.lang || "";
-			  if(value !== null && annotationType !== null){
+			  if (value != null && value !== "" && annotationType != null) {
 				await annotProp.addCompartmentSubCompartments2("Annotation",[
 					  {name:"AnnotationType",value:annotationType},
 					  {name:"Value",value:value},
@@ -4454,6 +5699,7 @@ async function visualizeOntology(ontology, importSettings){
 		let dataTypes = ontology.dataTypes;
 
 		for (const iri in dataTypes) {
+		  if (isBuiltInDatatype(iri)) continue;
 		  const dataType = dataTypes[iri];
 
 		  newPosition = { height: 150, width: 150, x: x, y: y};
@@ -4583,7 +5829,7 @@ async function visualizeOntology(ontology, importSettings){
 			  }
 		  } else if(sameAsIndivids.length === 2 && createdClasses[sameAsIndivids[0]] && createdClasses[sameAsIndivids[1]]){
 			const locLink = [x+50, y+150, x+50, y+350];
-			let cl = await Create_New_OWLGrEd_Element(locLink, "DifferentIndivid", true, createdClasses[sameAsIndivids[0]], createdClasses[sameAsIndivids[1]])
+			let cl = await Create_New_OWLGrEd_Element(locLink, "SameAsIndivid", true, createdClasses[sameAsIndivids[0]], createdClasses[sameAsIndivids[1]])
 			createdLinks[cl.obj._id] = cl;
 		  }
 		}
@@ -4592,7 +5838,7 @@ async function visualizeOntology(ontology, importSettings){
 	let editor = Interpreter.editor;
 
 		let element_list = editor.getElements();
-		var boxes = [];
+		var boxes = [element_list[pr.obj._id]];
 		var lines = [];
 		for(let elem_id in createdClasses){
 			let element  = element_list[createdClasses[elem_id].obj._id];
@@ -4613,9 +5859,9 @@ async function visualizeOntology(ontology, importSettings){
 function combineRestrictions(restrictions) {
   if (!Array.isArray(restrictions) || restrictions.length === 0) return [];
 
-  const keyOf = (r) => `${r.subject || ''}|${r.onProperty || ''}|${r.onClass || ''}`;
+  const keyOf = r => JSON.stringify([r.subject,r.onProperty,r.onClass,r.inverse===true]);
 
-  // group by subject + onProperty + onClass
+  // Keep the property direction when combining quantifiers and cardinality.
   const groups = new Map();
   for (const r of restrictions) {
     const k = keyOf(r);
@@ -4677,6 +5923,7 @@ function combineRestrictions(restrictions) {
       // identifiers
       subject: base.subject ?? null,
       onProperty: base.onProperty ?? null,
+      inverse: base.inverse === true,
       onClass: base.onClass ?? null,
       onDataRange: base.onDataRange ?? null,
 
@@ -4772,7 +6019,7 @@ function formatDatatypeForUI(iri, ontologyOrPrefixes) {
 }
 
 function buildDatatypeDefinitionForUI(dt, ontology) {
-  if (!dt) return null;
+  if (!dt || dt.definitionRangeIssue) return null;
   if (dt.definitionExpression) return dt.definitionExpression;
 
   if (dt.base) {
@@ -4788,6 +6035,54 @@ function buildDatatypeDefinitionForUI(dt, ontology) {
   return null;
 }
 
+
+
+function formatCardinalityRange(restriction = {}) {
+  // Convert numbers, strings, or N3.js RDF literals
+  // to non-negative integer strings.
+  const toCardinality = (value) => {
+    if (value?.termType === "Literal") {
+      value = value.value;
+    }
+
+    if (typeof value === "number") {
+      return Number.isSafeInteger(value) && value >= 0
+        ? String(value)
+        : null;
+    }
+
+    if (typeof value !== "string" || !/^\+?\d+$/.test(value)) {
+      return null;
+    }
+
+    return BigInt(value).toString();
+  };
+
+  // Prefer qualified cardinality when available
+  const exact =
+    toCardinality(restriction.qualifiedCardinality) ??
+    toCardinality(restriction.cardinality);
+
+  if (exact !== null) {
+    return exact;
+  }
+
+  const min =
+    toCardinality(restriction.minQualifiedCardinality) ??
+    toCardinality(restriction.minCardinality);
+
+  const max =
+    toCardinality(restriction.maxQualifiedCardinality) ??
+    toCardinality(restriction.maxCardinality);
+
+  if (min === null && max === null) {
+    return null;
+  }
+
+  return `${min ?? "0"}..${max ?? "*"}`;
+}
+
+/*
 // Returns a string like "0..n", "1..*", or "n..m"
 function formatCardinalityRange(restriction) {
   // 1) Exact cardinality dominates (qualified preferred)
@@ -4821,7 +6116,7 @@ function formatCardinalityRange(restriction) {
 
   return `${min}..${maxStr}`;
   // return null;
-}
+}*/
 
 // Read an RDF list (rdf:first/rest ... rdf:nil) into an array of terms
 function parseRdfList(store, head) {
@@ -4879,14 +6174,8 @@ function datatypeIriToManchester(iri, prefixes = {}) {
   if (!iri) return null;
   const builtIn = getDatatypeLocalName(iri);
   if (builtIn) return builtIn;
-  return iriToPrefixed(iri, prefixes);
-}
-
-function termToManchesterDatatype(term, prefixes = {}) {
-  if (!term) return null;
-  if (term.termType === 'NamedNode') return datatypeIriToManchester(term.value, prefixes);
-  // For blank nodes, caller should serialize via serializeDataRange()
-  return null;
+  const name = expressionEntityName(iri,prefixes);
+  return [XSD,RDF,RDFS,OWL].some(namespace=>getDatatypeLocalName(namespace+name)) ? `<${iri}>` : name;
 }
 
 function escapeQuotedString(s) {
@@ -4928,106 +6217,78 @@ function literalToManchester(lit, prefixes = {}) {
 
 // Serialize an OWL2 datatype expression node to Manchester datatype expression (no outer parentheses added here).
 // Returns { text, needsParens }
-function serializeDataRange(store, term, prefixes = {}, visited = new Set()) {
-  if (!term) return { text: null, needsParens: false };
-
-  // Named datatype
-  if (term.termType === 'NamedNode') {
-    return { text: datatypeIriToManchester(term.value, prefixes), needsParens: false };
+function recordImportedDataRange(state,entity,field,text,predicate) {
+  const issue = field==='definitionExpression' ? 'definitionRangeIssue' : 'rangeExpressionIssue';
+  if (!text || (entity[field] && entity[field]!==text) || entity[issue]) {
+    if (!entity[issue])
+      (state.unprocessedAxioms ||= []).push({type:'UnresolvedDataRange',subject:entity.iri,predicate});
+    entity[issue] = true;
+    delete entity[field];
+    return;
   }
+  entity[field] = text;
+}
 
-  // Literals appear only in owl:oneOf lists (datatype enumerations)
-  if (term.termType === 'Literal') {
-    return { text: literalToManchester(term, prefixes), needsParens: false };
+function dataRangeLiteral(lit,prefixes) {
+  if (lit?.termType!=='Literal') return null;
+  const value = lit.value;
+  const datatype = lit.datatype?.value;
+  const quoted = `"${escapeQuotedString(value)}"`;
+  if (lit.language) return `${quoted}@${lit.language.toLowerCase()}`;
+  if (!datatype || datatype===XSD+'string') return quoted;
+  if (datatype===XSD+'integer' && /^[+-]?\d+$/.test(value)) return value;
+  if (datatype===XSD+'decimal' && /^[+-]?\d+\.\d+$/.test(value)) return value;
+  return `${quoted}^^${datatypeIriToManchester(datatype,prefixes)}`;
+}
+
+// The whole range must be representable. For example, an unsupported facet
+// must never turn a bounded integer definition into an unrestricted integer.
+function serializeDataRange(store,term,prefixes = {},visited = new Set()) {
+  const invalid = {text:null,needsParens:false};
+  if (term?.termType==='NamedNode')
+    return {text:datatypeIriToManchester(term.value,prefixes),needsParens:false};
+  if (term?.termType!=='BlankNode' || visited.has(term.value)) return invalid;
+  const ancestors = new Set(visited).add(term.value);
+  const get = predicate => store.getQuads(term,namedNode(OWL+predicate),null,null);
+  const constructors = ['intersectionOf','unionOf','datatypeComplementOf','oneOf','onDatatype']
+    .flatMap(get);
+  const restrictionLists = get('withRestrictions');
+  if (constructors.length!==1) return invalid;
+  const {predicate,object} = constructors[0];
+  const operator = predicate.value.slice(OWL.length);
+  if (operator==='onDatatype') {
+    if (object.termType!=='NamedNode' || restrictionLists.length!==1) return invalid;
+    const entries = readClassOperands(store,restrictionLists[0].object);
+    const facets = entries.map(item=>{
+      if (item.termType!=='BlankNode') return null;
+      const statements = store.getQuads(item,null,null,null);
+      if (statements.length!==1) return null;
+      const [statement] = statements;
+      const facet = XSD_FACET_TO_MANCHESTER[statement.predicate.value];
+      const value = dataRangeLiteral(statement.object,prefixes);
+      return facet && value ? `${facet} ${value}` : null;
+    });
+    if (!facets.length || facets.some(value=>!value)) return invalid;
+    return {text:`${datatypeIriToManchester(object.value,prefixes)}[${facets.join(', ')}]`,needsParens:true};
   }
-
-  if (term.termType !== 'BlankNode') {
-    return { text: null, needsParens: false };
+  if (restrictionLists.length) return invalid;
+  const childText = child=>{
+    const childRange = serializeDataRange(store,child,prefixes,ancestors);
+    return childRange.text && (childRange.needsParens ? `(${childRange.text})` : childRange.text);
+  };
+  if (operator==='datatypeComplementOf') {
+    const inner = childText(object);
+    return inner ? {text:`not ${inner}`,needsParens:true} : invalid;
   }
-
-  // loop breaker
-  if (visited.has(term.value)) return { text: null, needsParens: false };
-  visited.add(term.value);
-
-  const get1 = (pIri) => store.getQuads(term, namedNode(pIri), null, null)[0]?.object || null;
-
-  // intersectionOf / unionOf
-  const inter = get1(OWL + 'intersectionOf');
-  if (inter) {
-    const items = parseRdfList(store, inter);
-    const parts = items.map(t => serializeDataRange(store, t, prefixes, visited).text).filter(Boolean);
-    return { text: parts.join(' and '), needsParens: true };
+  const items = readClassOperands(store,object);
+  if (operator==='oneOf') {
+    const literals = items.map(item=>dataRangeLiteral(item,prefixes));
+    if (!literals.length || literals.some(value=>!value)) return invalid;
+    return {text:`{ ${literals.join(', ')} }`,needsParens:true};
   }
-
-  const uni = get1(OWL + 'unionOf');
-  if (uni) {
-    const items = parseRdfList(store, uni);
-    const parts = items.map(t => serializeDataRange(store, t, prefixes, visited).text).filter(Boolean);
-    return { text: parts.join(' or '), needsParens: true };
-  }
-
-  // datatypeComplementOf
-  const comp = get1(OWL + 'datatypeComplementOf');
-  if (comp) {
-    const inner = serializeDataRange(store, comp, prefixes, visited);
-    const innerTxt = inner.text ? (inner.needsParens ? `(${inner.text})` : inner.text) : null;
-    return { text: innerTxt ? `not ${innerTxt}` : null, needsParens: true };
-  }
-
-  // oneOf (datatype enumeration)
-  const oneOf = get1(OWL + 'oneOf');
-  if (oneOf) {
-    const items = parseRdfList(store, oneOf);
-    const parts = items.map(t => literalToManchester(t, prefixes)).filter(Boolean);
-    return { text: `{ ${parts.join(', ')} }`, needsParens: true };
-  }
-
-  // onDatatype + withRestrictions
-  const onDt = get1(OWL + 'onDatatype');
-  const withR = get1(OWL + 'withRestrictions');
-  if (onDt && onDt.termType === 'NamedNode') {
-    const base = datatypeIriToManchester(onDt.value, prefixes);
-    if (withR) {
-      const restrItems = parseRdfList(store, withR);
-      const parts = [];
-
-      for (const rTerm of restrItems) {
-        if (!rTerm || rTerm.termType !== 'BlankNode') continue;
-
-        // Find first facet predicate we know
-        let facetPred = null;
-        let facetObj = null;
-
-        const quads = store.getQuads(rTerm, null, null, null);
-        for (const q of quads) {
-          const mp = XSD_FACET_TO_MANCHESTER[q.predicate.value];
-          if (mp) {
-            facetPred = mp;
-            facetObj = q.object;
-            break;
-          }
-        }
-
-        if (!facetPred || !facetObj) continue;
-
-        const vTxt = (facetObj.termType === 'Literal') ? literalToManchester(facetObj, prefixes)
-                  : (facetObj.termType === 'NamedNode') ? iriToPrefixed(facetObj.value, prefixes)
-                  : null;
-
-        if (vTxt) parts.push(`${facetPred} ${vTxt}`);
-      }
-
-      if (parts.length > 0) {
-        return { text: `${base}[${parts.join(', ')}]`, needsParens: true };
-      }
-    }
-
-    // plain base datatype (typed as a bnode)
-    return { text: base, needsParens: true };
-  }
-
-  // Unknown/unsupported bnode form
-  return { text: null, needsParens: false };
+  const parts = items.map(childText);
+  if (parts.length<2 || parts.some(item=>!item)) return invalid;
+  return {text:parts.join(operator==='intersectionOf' ? ' and ' : ' or '),needsParens:true};
 }
 
 // Convenience: wrap complex expressions with parentheses for UI compartments where OWLGrEd expects "( ... )"
@@ -5070,7 +6331,7 @@ function serializeSomePrimary(store, term, prefixes = {}, visited = new Set()) {
   if (term.termType === 'NamedNode') {
     return termLooksLikeDatatypeIri(term.value)
       ? formatDatatypeForUI(term.value, prefixes)
-      : iriToPrefixed(term.value, prefixes);
+      : expressionEntityName(term.value, prefixes);
   }
 
   // Literals (for value / literal list)
@@ -5081,33 +6342,65 @@ function serializeSomePrimary(store, term, prefixes = {}, visited = new Set()) {
   // Blank nodes: could be class expr, restriction, or datatype expression
   if (term.termType !== 'BlankNode') return null;
 
-  // Try datatype/data range first (some/only targets may be data ranges)
-  const dr = serializeDataRange(store, term, prefixes, visited);
-  if (dr && dr.text) {
-    // For SomePrimary, only parenthesize when needed
-    return dr.needsParens ? `(${dr.text})` : dr.text;
-  }
-
-  // Otherwise treat as a class expression
-  const ce = serializeClassExpression(store, term, prefixes, visited);
-  if (ce && ce.text) {
-    return ce.needsParens ? `(${ce.text})` : ce.text;
-  }
-
-  return null;
+  // Object class operators and data-range operators can share RDF list
+  // predicates. Use the Class serializer for Boolean operands so nested
+  // grouping is preserved and malformed operand lists fail as a whole.
+  const classOperators = ['intersectionOf','unionOf','complementOf','onProperty'];
+  const isClassExpression = classOperators.some(predicate =>
+    store.getQuads(term,namedNode(OWL+predicate),null,null).length);
+  const result = isClassExpression ? serializeClassExpression(store,term,prefixes,visited)
+    : serializeDataRange(store,term,prefixes,new Set(visited));
+  if (!result?.text) return null;
+  return result.needsParens ? `(${result.text})` : result.text;
 }
 
-function serializeRestrictionManchester(store, bn, prefixes = {}, visited = new Set()) {
-  // Determine property / inverse
-  const onProp = store.getQuads(bn, namedNode(OWL + 'onProperty'), null, null)[0]?.object || null;
+// Manchester aliases have a narrower syntax than Turtle prefixed names.
+function expressionEntityName(iri, prefixes, individual = false) {
+  const canUse = name => /^(?:[A-Za-z](?:[\w-]|\.(?=[\w-]))*:)?[A-Za-z_][\w.-]*$/.test(name) &&
+    (!/^(?:and|or|not|that|inverse|some|only|value|self|min|max|exactly|Thing|Nothing|true|false)$/i.test(name) ||
+      (!individual && ['Thing','Nothing'].includes(name) && iri===OWL+name));
+  const base = prefixes[''] ?? prefixes[':'];
+  if (base && iri.startsWith(base)) {
+    const local = iri.slice(base.length);
+    if (!local.includes(':') && canUse(local)) return local;
+  }
+  const name = iriToPrefixed(iri, prefixes);
+  return canUse(name) ? name : `<${iri}>`;
+}
+
+function readClassOperands(store, head, graph = null, allowNamedCells = false) {
+  const items = [], visited = new Set();
+  let node = head;
+  while ((node?.termType === 'BlankNode' || allowNamedCells && node?.termType==='NamedNode' &&
+      node.value!==RDF+'nil') && !visited.has(node.id)) {
+    visited.add(node.id);
+    const [first, rest] = ['first', 'rest'].map(predicate =>
+      store.getQuads(node, namedNode(RDF + predicate), null, graph));
+    if (first.length !== 1 || rest.length !== 1) return [];
+    items.push(first[0].object);
+    node = rest[0].object;
+  }
+  return node?.termType === 'NamedNode' && node.value === RDF + 'nil' ? items : [];
+}
+
+function serializeRestrictionManchester(store, bn, prefixes = {}, visited = new Set(), dataProperty = false, enumerationFiller = null) {
+  const get = predicate => store.getQuads(bn,namedNode(OWL+predicate),null,null);
+  const properties = get('onProperty');
+  const restrictions = ['someValuesFrom','allValuesFrom','hasValue','hasSelf',
+    'minCardinality','maxCardinality','cardinality',
+    'minQualifiedCardinality','maxQualifiedCardinality','qualifiedCardinality'];
+  if (properties.length!==1 || restrictions.flatMap(get).length!==1 ||
+      get('onClass').length+get('onDataRange').length>1) return null;
+  const onProp = properties[0].object;
   let inverse = false;
   let propIri = null;
 
   if (onProp?.termType === 'NamedNode') {
     propIri = onProp.value;
   } else if (onProp?.termType === 'BlankNode') {
-    const inv = store.getQuads(onProp, namedNode(OWL + 'inverseOf'), null, null)[0]?.object;
-    if (inv?.termType === 'NamedNode') {
+    const inverseRows = store.getQuads(onProp, namedNode(OWL + 'inverseOf'), null, null);
+    const inv = inverseRows[0]?.object;
+    if (inverseRows.length===1 && inv?.termType === 'NamedNode') {
       inverse = true;
       propIri = inv.value;
     }
@@ -5115,8 +6408,8 @@ function serializeRestrictionManchester(store, bn, prefixes = {}, visited = new 
 
   if (!propIri) return null;
 
-  const propTxt = iriToPrefixed(propIri, prefixes);
-  const headTxt = inverse ? `inverse(${propTxt})` : propTxt;
+  const propTxt = expressionEntityName(propIri, prefixes);
+  const headTxt = inverse ? `inverse (${propTxt})` : propTxt;
 
   // Fillers
   const some = store.getQuads(bn, namedNode(OWL + 'someValuesFrom'), null, null)[0]?.object || null;
@@ -5135,75 +6428,112 @@ function serializeRestrictionManchester(store, bn, prefixes = {}, visited = new 
   const onClass     = store.getQuads(bn, namedNode(OWL + 'onClass'), null, null)[0]?.object || null;
   const onDataRange = store.getQuads(bn, namedNode(OWL + 'onDataRange'), null, null)[0]?.object || null;
 
-  const lit2num = (lit) => (lit && lit.termType === 'Literal' ? Number(lit.value) : null);
+  if ((onClass || onDataRange) && (some || all || hv || hs) || dataProperty && onClass) return null;
+
+  const cardinality = lit => lit?.termType==='Literal' && /^\+?[0-9]+$/.test(lit.value)
+    ? lit.value.replace(/^\+/,'').replace(/^0+(?=[0-9])/,'') : null;
+
+  const declared = kind => store.getQuads(namedNode(propIri),namedNode(RDF+'type'),namedNode(OWL+kind),null).length > 0;
+
+  if (inverse && (dataProperty || onDataRange || declared('DatatypeProperty'))) return null;
+  if (inverse && [some,all,onClass].some(term=>term && (term.termType==='Literal' ||
+      (term.termType==='NamedNode' && termLooksLikeDatatypeIri(term.value))))) return null;
+
+  const serializeFiller = (term, asData) => {
+    asData ||= term.termType==='BlankNode' && declared('DatatypeProperty');
+    if (enumerationFiller) {
+      if (asData || !term.equals(enumerationFiller)) return null;
+      const result = serializeClassExpression(store,term,prefixes,visited);
+      return result.text && (result.needsParens && !result.isEnumeration ? `(${result.text})` : result.text);
+    }
+    if (!asData) return serializeSomePrimary(store,term,prefixes,visited);
+    const range = serializeDataRange(store,term,prefixes,visited);
+    return range.text && (range.needsParens ? `(${range.text})` : range.text);
+  };
 
   // some / only
   if (some) {
-    const v = serializeSomePrimary(store, some, prefixes, visited);
+    const v = serializeFiller(some,dataProperty);
     return v ? `${headTxt} some ${v}` : null;
   }
   if (all) {
-    const v = serializeSomePrimary(store, all, prefixes, visited);
+    const v = serializeFiller(all,dataProperty);
     return v ? `${headTxt} only ${v}` : null;
   }
 
-  // value
-  if (hv) {
-    const v = serializeSomePrimary(store, hv, prefixes, visited);
-    return v ? `${headTxt} value ${v}` : null;
-  }
-
-  // Self
-  if (hs && hs.termType === 'Literal' && String(hs.value).toLowerCase() === 'true') {
-    return `${headTxt} Self`;
+  if (hv || hs) {
+    const isDataProperty = dataProperty || declared('DatatypeProperty');
+    if (hv?.termType==='Literal') {
+      // Preserve the RDF term. Only xsd:integer and xsd:decimal can safely
+      // use the corresponding bare Manchester numeric forms.
+      const lang = hv.language;
+      if (inverse || declared('ObjectProperty') ||
+          /[\u0000\uD800-\uDFFF]/u.test(hv.value) || hv.direction ||
+          (lang ? !/^[a-z]+(?:-[a-z0-9]+)*$/i.test(lang) : [RDF+'langString',RDF+'dirLangString'].includes(hv.datatype?.value))) return null;
+      const value = dataRangeLiteral(hv,prefixes);
+      return value ? `${headTxt} value ${value}` : null;
+    }
+    if (isDataProperty) return null;
+    if (hv?.termType==='NamedNode')
+      return `${headTxt} value ${expressionEntityName(hv.value,prefixes,true)}`;
+    if (hs?.termType==='Literal' && hs.datatype?.value===XSD+'boolean' && ['true','1'].includes(hs.value))
+      return `${headTxt} Self`;
+    return null;
   }
 
   // Cardinalities (prefer qualified when present)
-  const exact = lit2num(qCard) ?? lit2num(card);
-  const min   = lit2num(qMinCard) ?? lit2num(minCard);
-  const max   = lit2num(qMaxCard) ?? lit2num(maxCard);
+  const exact = cardinality(qCard) ?? cardinality(card);
+  const min   = cardinality(qMinCard) ?? cardinality(minCard);
+  const max   = cardinality(qMaxCard) ?? cardinality(maxCard);
 
   const fillerTerm = onClass || onDataRange || null;
-  const fillerTxt = fillerTerm ? serializeSomePrimary(store, fillerTerm, prefixes, visited) : null;
+  const fillerTxt = fillerTerm ? serializeFiller(fillerTerm,!!onDataRange) : null;
+  if (Boolean(fillerTerm)!==Boolean(qMinCard || qMaxCard || qCard) ||
+      (fillerTerm && !fillerTxt)) return null;
 
-  if (Number.isInteger(exact)) {
+  if (exact!==null) {
     return fillerTxt ? `${headTxt} exactly ${exact} ${fillerTxt}` : `${headTxt} exactly ${exact}`;
   }
-  if (Number.isInteger(min)) {
+  if (min!==null) {
     return fillerTxt ? `${headTxt} min ${min} ${fillerTxt}` : `${headTxt} min ${min}`;
   }
-  if (Number.isInteger(max)) {
+  if (max!==null) {
     return fillerTxt ? `${headTxt} max ${max} ${fillerTxt}` : `${headTxt} max ${max}`;
   }
 
   return null;
 }
 
-function serializeClassExpression(store, term, prefixes = {}, visited = new Set()) {
+function serializeClassExpression(store, term, prefixes = {}, visited = new Set(), enumerationFiller = null) {
   if (!term) return { text: null, needsParens: false };
 
   // Avoid cycles
   if (term.termType === 'BlankNode') {
     if (visited.has(term.value)) return { text: null, needsParens: false };
-    visited.add(term.value);
+    visited = new Set(visited).add(term.value);
   }
 
   // Named class (or named datatype used as filler)
   if (term.termType === 'NamedNode') {
     const t = termLooksLikeDatatypeIri(term.value)
       ? formatDatatypeForUI(term.value, prefixes)
-      : iriToPrefixed(term.value, prefixes);
+      : expressionEntityName(term.value, prefixes);
     return { text: t, needsParens: false };
   }
 
   // Restriction bnodes
   if (term.termType === 'BlankNode') {
+    const constructors = ['onProperty','complementOf','intersectionOf','unionOf','oneOf'];
+    if (constructors.flatMap(predicate =>
+      store.getQuads(term,namedNode(OWL+predicate),null,null)).length!==1)
+      return {text:null,needsParens:false};
     // If this looks like a Restriction, serialize it
     const hasOnProp = store.getQuads(term, namedNode(OWL + 'onProperty'), null, null).length > 0;
     if (hasOnProp) {
-      const rTxt = serializeRestrictionManchester(store, term, prefixes, visited);
+      const rTxt = serializeRestrictionManchester(store, term, prefixes, visited, false, enumerationFiller);
       return { text: rTxt, needsParens: true };
     }
+    if (enumerationFiller) return {text:null,needsParens:false};
 
     // complementOf
     const comp = store.getQuads(term, namedNode(OWL + 'complementOf'), null, null)[0]?.object || null;
@@ -5214,36 +6544,37 @@ function serializeClassExpression(store, term, prefixes = {}, visited = new Set(
     }
 
     // intersectionOf / unionOf
-    const inter = store.getQuads(term, namedNode(OWL + 'intersectionOf'), null, null)[0]?.object || null;
+    const inter = store.getQuads(term,namedNode(OWL+'intersectionOf'),null,null)[0];
     if (inter) {
-      const items = parseRdfList(store, inter);
+      const items = readClassOperands(store,inter.object,inter.graph,true);
       const parts = items.map(t => {
         const r = serializeClassExpression(store, t, prefixes, visited);
         return r.text ? (r.needsParens ? `(${r.text})` : r.text) : null;
-      }).filter(Boolean);
-      return { text: parts.join(' and '), needsParens: true };
+      });
+      return { text: parts.length >= 2 && parts.every(Boolean) ? parts.join(' and ') : null,
+        needsParens: true };
     }
 
-    const uni = store.getQuads(term, namedNode(OWL + 'unionOf'), null, null)[0]?.object || null;
+    const uni = store.getQuads(term,namedNode(OWL+'unionOf'),null,null)[0];
     if (uni) {
-      const items = parseRdfList(store, uni);
+      const items = readClassOperands(store,uni.object,uni.graph,true);
       const parts = items.map(t => {
         const r = serializeClassExpression(store, t, prefixes, visited);
         return r.text ? (r.needsParens ? `(${r.text})` : r.text) : null;
-      }).filter(Boolean);
-      return { text: parts.join(' or '), needsParens: true };
+      });
+      return { text: parts.length >= 2 && parts.every(Boolean) ? parts.join(' or ') : null,
+        needsParens: true };
     }
 
     // oneOf (class enumeration)
-    const oneOf = store.getQuads(term, namedNode(OWL + 'oneOf'), null, null)[0]?.object || null;
-    if (oneOf) {
-      const items = parseRdfList(store, oneOf);
-      const parts = items.map(t => {
-        if (t.termType === 'NamedNode') return iriToPrefixed(t.value, prefixes);
-        if (t.termType === 'Literal') return literalToManchester(t, prefixes);
-        return null;
-      }).filter(Boolean);
-      return { text: `{ ${parts.join(', ')} }`, needsParens: true };
+    const enumeration = store.getQuads(term,namedNode(OWL+'oneOf'),null,null)[0];
+    if (enumeration) {
+      const items = readClassOperands(store,enumeration.object,enumeration.graph,true);
+      if (!items.length || items.some(item=>!['NamedNode','BlankNode'].includes(item.termType)))
+        return {text:null,needsParens:false};
+      const parts = items.map(item=>item.termType==='BlankNode' ? '_:'+item.value :
+        expressionEntityName(item.value,prefixes,true));
+      return {text:`{ ${parts.join(', ')} }`,needsParens:true,isEnumeration:true};
     }
 
     // Unknown/unsupported bnode form
@@ -5251,6 +6582,31 @@ function serializeClassExpression(store, term, prefixes = {}, visited = new Set(
   }
 
   return { text: null, needsParens: false };
+}
+
+function importedDisjointExpressions(cls, ontology, settings) {
+  const seen = new Set();
+  return (cls.disjointClassExpressions ?? []).filter(text=>{
+    if (!showImportedClassExpressionRestriction(text,settings,cls)) return false;
+    const expression = (text.includes('{') || cls.dataValueExpressions?.includes(text)) &&
+      normalizeClassExpression(text,ontology);
+    if (!expression?.objectEnumeration && !expression?.hasDataValue) return true;
+    if (seen.has(expression.text)) return false;
+    seen.add(expression.text);
+    return true;
+  });
+}
+
+function showImportedClassExpressionRestriction(text, settings, cls) {
+  return (settings?.showPropertyRestrictions!==false || !cls.classExpressionRestrictions?.includes(text)) &&
+    (settings?.showDataProperties!==false || !cls.dataValueExpressions?.includes(text));
+}
+
+function showImportedSuperExpression(text, settings, cls) {
+  if (settings?.showSubclasses === false || !showImportedClassExpressionRestriction(text,settings,cls)) return false;
+  if (cls.dataRangeRestrictions?.includes(text) && settings?.showDataProperties === false) return false;
+  const restriction = /^(?:inverse\s+\([^)]*\)|<[^<>]*>|[^\s()]+)\s+(?:some|only|value|self|min|max|exactly)\b/iu;
+  return settings?.showPropertyRestrictions !== false || !restriction.test(text);
 }
 
 function serializeClassExpressionForUI(store, term, prefixes = {}) {
@@ -5307,22 +6663,14 @@ function parseChainItem(store, term) {
 function getComplementTargetIri(store, bn) {
   if (!bn || bn.termType !== 'BlankNode') return null;
 
-  // Must be a class expression with owl:complementOf some target
-  const hasClassType =
-    store.getQuads(bn, namedNode(RDF + 'type'), namedNode(OWL + 'Class'), null).length > 0;
-
-  const compObj = store.getQuads(bn, namedNode(OWL + 'complementOf'), null, null)[0]?.object;
-  if (!compObj) return null;
-
-  // Prefer NamedNode target: owl:complementOf :C
-  if (compObj.termType === 'NamedNode') return compObj.value;
-
-  // Be tolerant if someone serialized as a literal IRI string (non-standard)
-  if (compObj.termType === 'Literal') {
-    const v = compObj.value?.trim();
-    if (v && (v.startsWith('http://') || v.startsWith('https://'))) return v;
-  }
-  return null;
+  const statements = store.getQuads(bn, null, null, null);
+  const targets = statements.filter(quad => quad.predicate.value === OWL + 'complementOf');
+  const otherConstructors = ['intersectionOf', 'unionOf', 'oneOf', 'onProperty', 'onDatatype',
+    'datatypeComplementOf'];
+  if (targets.length !== 1 || targets[0].object.termType !== 'NamedNode' ||
+      statements.some(quad => otherConstructors.some(name => quad.predicate.value === OWL + name)))
+    return null;
+  return targets[0].object.value;
 }
 
 function flattenObjectToArray(obj, prefix = '') {
@@ -5341,6 +6689,31 @@ function flattenObjectToArray(obj, prefix = '') {
     return result;
 }
 
+
+// v0.13: equality (owl:sameAs) is transitive; unlike differentFrom,
+// its grouped visualization uses connected components rather than cliques.
+function identityComponentsV13(pairs) {
+  const adj = new Map();
+  for (const [a, b] of uniqueUndirectedPairs(pairs)) {
+    if (!adj.has(a)) adj.set(a, new Set());
+    if (!adj.has(b)) adj.set(b, new Set());
+    adj.get(a).add(b); adj.get(b).add(a);
+  }
+  const seen = new Set(), groups = [];
+  for (const start of [...adj.keys()].sort()) {
+    if (seen.has(start)) continue;
+    const group = [], todo = [start];
+    seen.add(start);
+    while (todo.length) {
+      const node = todo.pop(); group.push(node);
+      for (const next of adj.get(node)) if (!seen.has(next)) {
+        seen.add(next); todo.push(next);
+      }
+    }
+    if (group.length >= 2) groups.push(group.sort());
+  }
+  return groups;
+}
 
 function groupDisjointClasses(pairs) {
   // 1) Normalise pairs (unordered, no duplicates, no self-pairs)
@@ -5480,53 +6853,11 @@ function findClassByEquivalentExpression(classes, classNames, operator = 'and') 
   return null;
 }
 
-function ensureAnonClassForNamedExpr(classes, classExpr, propertyIri, propertyKind = 'object') {
-  const found = findClassByEquivalentExpression(classes, classExpr, 'or');
-  const classExprString = classExpr.join(" or ");
-
-  if (found) {
-    if (propertyKind === 'object') {
-      (found.objectProperties ||= []);
-      if (!found.objectProperties.includes(propertyIri)) found.objectProperties.push(propertyIri);
-    } else {
-      (found.dataProperties ||= []);
-      if (!found.dataProperties.includes(propertyIri)) found.dataProperties.push(propertyIri);
-    }
-    return found.iri;
-  }
-
-  classes[classExprString] = {
-    iri: classExprString,
-    prefixed: "",
-    label: null,
-    comment: null,
-    annotations: [],
-    kind: "Class",
-    superClasses: [],
-    equivalentClasses: [
-      [
-        {
-          name: "EquivalentClass",
-          value: classExprString
-        }
-      ]
-    ],
-    disjointWith: [],
-    restrictions: [],
-    keys: [],
-    objectProperties: propertyKind === 'object' ? [propertyIri] : [],
-    dataProperties: propertyKind === 'data' ? [propertyIri] : [],
-    complementOf: [],
-    instances: [],
-    equivalentClassExpressions: [classExprString]
-  };
-
-  return classExprString;
-}
-
 export {
   loadOntololgyN3OWLGrEd,
   loadOntololgyFromProjectN3OWLGrEd,
+  loadOntololgyFunctionalSyntaxOWLGrEd,
+  loadOntololgyFromProjectFunctionalSyntaxOWLGrEd,
   loadOntololgyRDFLibOWLGrEd,
   loadOntololgyFromProjectRDFLibOWLGrEd
 }

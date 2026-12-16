@@ -1,76 +1,423 @@
-
 <template name="loadOntologyOWLGrEd">
-<style>
-    div.modal-body {
-        overflow-y: auto;
-        max-height: 60vh;
-    }
-</style>
+    <style>
+        /* Scoped styles: do not change other dialogs or form controls. */
+        #load-ontology-form-owlgred .modal-dialog {
+            width: 720px;
+            max-width: calc(100% - 24px);
+            margin: 20px auto;
+        }
 
-    <!-- Modal for new document -->
-    <div id="load-ontology-form-owlgred" class="modal fade">
-        <div class="modal-dialog">
+        :is(#load-ontology-form-owlgred, #owlgred-sync-review) .modal-content {
+            display: flex;
+            flex-direction: column;
+            max-height: calc(100vh - 40px);
+            overflow: hidden;
+            background: #fff;
+        }
+
+        :is(#load-ontology-form-owlgred, #owlgred-sync-review) .modal-header,
+        :is(#load-ontology-form-owlgred, #owlgred-sync-review) .modal-footer {
+            flex: 0 0 auto;
+            padding: 16px 24px;
+        }
+
+        :is(#load-ontology-form-owlgred, #owlgred-sync-review) .modal-title {
+            margin: 0;
+            font-size: 21px;
+            font-weight: 600;
+            line-height: 1.4;
+            color: #253247;
+        }
+
+        :is(#load-ontology-form-owlgred, #owlgred-sync-review) .modal-body {
+            flex: 1 1 auto;
+            min-height: 0;
+            height: auto;
+            max-height: none;
+            overflow-y: auto;
+            padding: 16px 24px 18px;
+            font-size: 14px;
+            line-height: 1.5;
+            color: #344054;
+        }
+
+        #load-ontology-form-owlgred .owlgred-file-section {
+            padding: 12px 16px;
+            margin: 0;
+            border: 1px solid #b8c7da;
+            border-radius: 6px;
+            background: #f5f8fc;
+        }
+
+        #load-ontology-form-owlgred .owlgred-file-label {
+            display: block;
+            margin: 0 0 8px;
+            color: #253247;
+            font-size: 14px;
+            font-weight: 600;
+        }
+
+        /* Explicitly restore a visible native file picker over theme styles. */
+        #load-ontology-form-owlgred #ontologyfileList {
+            display: block !important;
+            position: static !important;
+            visibility: visible !important;
+            opacity: 1 !important;
+            clip: auto !important;
+            clip-path: none !important;
+            transform: none !important;
+            box-sizing: border-box;
+            width: 100% !important;
+            max-width: 100%;
+            height: auto !important;
+            min-height: 42px;
+            margin: 0 !important;
+            padding: 4px !important;
+            border: 1px solid #9aabc0 !important;
+            border-radius: 4px;
+            background: #fff !important;
+            color: #344054;
+            font: inherit;
+            cursor: pointer;
+        }
+
+        #load-ontology-form-owlgred #ontologyfileList::file-selector-button {
+            margin-right: 12px;
+            padding: 7px 14px;
+            border: 1px solid #3c506d;
+            border-radius: 3px;
+            background: #3c506d;
+            color: #fff;
+            font: inherit;
+            font-weight: 600;
+            cursor: pointer;
+        }
+
+        #load-ontology-form-owlgred #ontologyfileList::file-selector-button:hover {
+            background: #2c3d56;
+        }
+
+        #load-ontology-form-owlgred .owlgred-hint {
+            margin: 7px 0 0;
+            font-size: 12px;
+            line-height: 1.5;
+            color: #596579;
+        }
+
+        #load-ontology-form-owlgred .owlgred-sync-settings {
+            margin-top: 18px;
+        }
+
+        #load-ontology-form-owlgred .owlgred-section-title {
+            margin: 0;
+            font-size: 17px;
+            font-weight: 600;
+            line-height: 1.4;
+            color: #253247;
+        }
+
+        #load-ontology-form-owlgred #owlgred-sync-parameters {
+            margin: 12px 0 0;
+        }
+
+        :is(#load-ontology-form-owlgred, #owlgred-sync-review) .owlgred-sync-group {
+            min-width: 0;
+            margin: 0 0 12px;
+            padding: 10px 16px;
+            border: 1px solid #d8e0e8;
+            border-radius: 6px;
+            background: #fff;
+        }
+
+        :is(#load-ontology-form-owlgred, #owlgred-sync-review) .owlgred-sync-group:last-child {
+            margin-bottom: 0;
+        }
+
+        :is(#load-ontology-form-owlgred, #owlgred-sync-review) .owlgred-group-title {
+            margin: 0 0 6px;
+            font-size: 14px;
+            font-weight: 600;
+            line-height: 1.4;
+            color: #253247;
+        }
+
+        #load-ontology-form-owlgred .owlgred-sync-setting {
+            min-width: 0;
+            margin: 0;
+            padding: 6px 0;
+            border: 0;
+        }
+
+        #load-ontology-form-owlgred .owlgred-missing-row + .owlgred-missing-row {
+            border-top: 1px solid #e5e9ef;
+        }
+
+        #load-ontology-form-owlgred .owlgred-missing-row legend {
+            float: left;
+            width: 32%;
+            margin: 0;
+            padding: 4px 12px 4px 0;
+            border: 0;
+            font-size: 13px;
+            font-weight: 600;
+            line-height: 1.5;
+            color: #344054;
+        }
+
+        #load-ontology-form-owlgred .owlgred-sync-options {
+            display: flex;
+            flex-direction: column;
+            align-items: flex-start;
+            gap: 3px;
+            margin: 0;
+            padding: 0;
+        }
+
+        #load-ontology-form-owlgred .owlgred-missing-row .owlgred-sync-options {
+            flex-direction: row;
+            flex-wrap: nowrap;
+            align-items: center;
+            column-gap: 12px;
+            overflow-x: auto;
+            white-space: nowrap;
+        }
+
+        #load-ontology-form-owlgred .owlgred-namespace-options {
+            display: flex;
+            flex-direction: column;
+            align-items: flex-start;
+            gap: 3px;
+        }
+
+        #load-ontology-form-owlgred .owlgred-sync-choice {
+            display: inline-flex;
+            position: static;
+            align-items: center;
+            min-height: 26px;
+            margin: 0;
+            padding: 3px 0;
+            font-size: 13px;
+            font-weight: 400;
+            line-height: 1.5;
+            color: #344054;
+            cursor: pointer;
+        }
+
+        #load-ontology-form-owlgred .owlgred-sync-choice:hover {
+            color: #172b4d;
+        }
+
+        #load-ontology-form-owlgred .owlgred-delete-choice {
+            color: #a13d33;
+        }
+
+        /* Override global custom checkbox/radio styles. */
+        #load-ontology-form-owlgred .owlgred-sync-choice input[type="checkbox"],
+        #load-ontology-form-owlgred .owlgred-sync-choice input[type="radio"] {
+            position: static !important;
+            display: inline-block !important;
+            visibility: visible !important;
+            opacity: 1 !important;
+            width: 16px !important;
+            height: 16px !important;
+            min-width: 16px;
+            margin: 0 8px 0 0 !important;
+            padding: 0 !important;
+            appearance: auto !important;
+            -webkit-appearance: auto !important;
+            transform: none !important;
+            clip: auto !important;
+            clip-path: none !important;
+            box-shadow: none !important;
+            accent-color: #3468ac;
+            cursor: pointer;
+            flex-shrink: 0;
+        }
+
+        #load-ontology-form-owlgred .owlgred-sync-choice input + span::before,
+        #load-ontology-form-owlgred .owlgred-sync-choice input + span::after {
+            content: none !important;
+            display: none !important;
+        }
+
+        #load-ontology-form-owlgred input:focus-visible,
+        :is(#load-ontology-form-owlgred, #owlgred-sync-review) button:focus-visible {
+            outline: 2px solid #3468ac;
+            outline-offset: 3px;
+        }
+
+        #load-ontology-form-owlgred .owlgred-removal-note {
+            margin: 0 0 4px;
+            color: #596579;
+            font-size: 12px;
+            line-height: 1.5;
+        }
+
+        :is(#load-ontology-form-owlgred, #owlgred-sync-review) .modal-footer .btn {
+            min-height: 38px;
+            padding: 8px 16px;
+            font-size: 14px;
+        }
+
+        @media (max-width: 580px) {
+            #load-ontology-form-owlgred .modal-dialog {
+                margin: 12px auto;
+            }
+
+            :is(#load-ontology-form-owlgred, #owlgred-sync-review) .modal-content {
+                max-height: calc(100vh - 24px);
+            }
+
+            :is(#load-ontology-form-owlgred, #owlgred-sync-review) .modal-header,
+            :is(#load-ontology-form-owlgred, #owlgred-sync-review) .modal-body,
+            :is(#load-ontology-form-owlgred, #owlgred-sync-review) .modal-footer {
+                padding: 14px 16px;
+            }
+
+            :is(#load-ontology-form-owlgred, #owlgred-sync-review) .owlgred-sync-group,
+            #load-ontology-form-owlgred .owlgred-file-section {
+                padding: 12px;
+            }
+
+            #load-ontology-form-owlgred .owlgred-missing-row legend {
+                float: none;
+                width: 100%;
+                padding: 0 0 5px;
+            }
+        }
+    </style>
+
+    <div id="load-ontology-form-owlgred" class="modal fade" tabindex="-1"
+         role="dialog" aria-labelledby="owlgred-upload-title">
+        <div class="modal-dialog" role="document">
             <div class="modal-content">
                 <div class="modal-header">
-                    <button type="button" class="close" data-dismiss="modal" aria-hidden="true">&times;</button>
-                    <h4 class="modal-title">Upload</h4>
+                    <button type="button" class="close" data-dismiss="modal" aria-label="Close">&times;</button>
+                    <h4 class="modal-title" id="owlgred-upload-title">
+                        {{#if fromDiagramm}}Synchronize ontology{{else}}Upload ontology{{/if}}
+                    </h4>
                 </div>
+
                 <div class="modal-body">
-                    <div class="panel panel-default">
-                        <div class="panel-tab clearfix">
-                            <ul class="tab-bar">
-                                <li class="active" id="project-members"><a href="#projectfile" data-toggle="tab">File</a></li>
-                                <!-- <li id="find-people"><a href="#projecturl" data-toggle="tab">URL</a></li> -->
-                            </ul>
-                        </div>
-                        <div class="panel-body">
-                            <div class="tab-content user-tab-content">
-
-                                <!-- tab1 -->
-                                <div class="tab-pane fade in active" id="projectfile">
-
-                                    <form class="form-horizontal" role="form">
-                                        <div class="form-group">
-                                            <div class="col-sm-10">
-                                                <input id="ontologyfileList" type='file'>
-                                            </div>
-                                        </div>
-                                    </form>
-
-                                </div>
-                                <!-- end of tab1 -->
-
-                                <!-- tab2 -->
-                                <!-- <div class="tab-pane fade padding-10" id="projecturl"> -->
-
-                                    <!-- <form class="form-horizontal" role="form"> -->
-                                        <!-- <div class="form-group"> -->
-                                            <!-- <label for="import-url" class="col-sm-1 control-label">URL</label> -->
-                                            <!-- <div class="col-sm-11"> -->
-                                                <!-- <input id="import-projecturl" type="text" class="form-control" value="" autocomplete="off" > -->
-                                            <!-- </div> -->
-                                        <!-- </div> -->
-                                    <!-- </form> -->
-
-                                <!-- </div> -->
-
-                                <!-- end of tab2 -->
-
-
-                            </div>
-                        </div>
+                    <div class="owlgred-file-section">
+                        <label for="ontologyfileList" class="owlgred-file-label">Ontology file</label>
+                        <input id="ontologyfileList" type="file" aria-describedby="owlgred-file-hint">
+                        <p class="owlgred-hint" id="owlgred-file-hint">
+                            Supported formats: Turtle, TriG, N3, N-Triples, N-Quads, RDF/XML,
+                            JSON-LD and OWL Functional Syntax.
+                        </p>
                     </div>
+
+                    {{#if fromDiagramm}}
+                    <section class="owlgred-sync-settings" aria-labelledby="owlgred-sync-title">
+                        <h4 class="owlgred-section-title" id="owlgred-sync-title">Synchronization settings</h4>
+                        <p class="owlgred-hint">Choose how the uploaded ontology should update the current diagram.</p>
+
+                        <form id="owlgred-sync-parameters" role="form">
+                            <section class="owlgred-sync-group" aria-labelledby="owlgred-updates-title">
+                                <h5 class="owlgred-group-title" id="owlgred-updates-title">Add and update</h5>
+                                <div class="owlgred-sync-options">
+                                    <label class="owlgred-sync-choice">
+                                        <input type="checkbox" id="sync-add-new-elements" checked>
+                                        <span>Add new elements and relationships</span>
+                                    </label>
+                                    <label class="owlgred-sync-choice">
+                                        <input type="checkbox" id="sync-update-existing-elements" checked>
+                                        <span>Update existing elements and compartments</span>
+                                    </label>
+                                </div>
+                            </section>
+
+                            <section class="owlgred-sync-group" aria-labelledby="owlgred-missing-title">
+                                <h5 class="owlgred-group-title" id="owlgred-missing-title">Items missing from the uploaded ontology</h5>
+                                <p class="owlgred-removal-note">Decide by user opens Review for eligible deletions. Delete missing removes items that sync can verify.</p>
+
+                                <fieldset class="owlgred-sync-setting owlgred-missing-row">
+                                    <legend>Elements</legend>
+                                    <div class="owlgred-sync-options">
+                                        <label class="owlgred-sync-choice">
+                                            <input type="radio" name="sync-missing-elements" value="keep" checked>
+                                            <span>Keep existing</span>
+                                        </label>
+                                        <label class="owlgred-sync-choice owlgred-delete-choice">
+                                            <input type="radio" name="sync-missing-elements" value="delete">
+                                            <span>Delete missing</span>
+                                        </label>
+                                        <label class="owlgred-sync-choice">
+                                            <input type="radio" name="sync-missing-elements" value="review">
+                                            <span>Decide by user</span>
+                                        </label>
+                                    </div>
+                                </fieldset>
+
+                                <fieldset class="owlgred-sync-setting owlgred-missing-row">
+                                    <legend>Relationships</legend>
+                                    <div class="owlgred-sync-options">
+                                        <label class="owlgred-sync-choice">
+                                            <input type="radio" name="sync-missing-relationships" value="keep" checked>
+                                            <span>Keep existing</span>
+                                        </label>
+                                        <label class="owlgred-sync-choice owlgred-delete-choice">
+                                            <input type="radio" name="sync-missing-relationships" value="delete">
+                                            <span>Delete missing</span>
+                                        </label>
+                                        <label class="owlgred-sync-choice">
+                                            <input type="radio" name="sync-missing-relationships" value="review">
+                                            <span>Decide by user</span>
+                                        </label>
+                                    </div>
+                                </fieldset>
+
+                                <fieldset class="owlgred-sync-setting owlgred-missing-row">
+                                    <legend>Compartments / rows</legend>
+                                    <div class="owlgred-sync-options">
+                                        <label class="owlgred-sync-choice">
+                                            <input type="radio" name="sync-missing-compartment-rows" value="keep" checked>
+                                            <span>Keep existing</span>
+                                        </label>
+                                        <label class="owlgred-sync-choice owlgred-delete-choice">
+                                            <input type="radio" name="sync-missing-compartment-rows" value="delete">
+                                            <span>Delete missing</span>
+                                        </label>
+                                        <label class="owlgred-sync-choice">
+                                            <input type="radio" name="sync-missing-compartment-rows" value="review">
+                                            <span>Decide by user</span>
+                                        </label>
+                                    </div>
+                                </fieldset>
+                            </section>
+
+                            <section class="owlgred-sync-group" aria-labelledby="owlgred-namespace-title">
+                                <h5 class="owlgred-group-title" id="owlgred-namespace-title">Namespace declarations</h5>
+                                <div class="owlgred-sync-options owlgred-namespace-options" role="radiogroup" aria-labelledby="owlgred-namespace-title">
+                                    <label class="owlgred-sync-choice">
+                                        <input type="radio" name="sync-namespace-policy" value="merge" checked>
+                                        <span>Merge (review conflicts)</span>
+                                    </label>
+                                    <label class="owlgred-sync-choice">
+                                        <input type="radio" name="sync-namespace-policy" value="replace">
+                                        <span>Replace with uploaded declarations</span>
+                                    </label>
+                                    <label class="owlgred-sync-choice">
+                                        <input type="radio" name="sync-namespace-policy" value="keep">
+                                        <span>Keep existing declarations</span>
+                                    </label>
+                                </div>
+                            </section>
+                        </form>
+                    </section>
+                    {{/if}}
                 </div>
+
                 <div class="modal-footer">
-				    <button type="button" class="btn btn-default" data-dismiss="modal">Close</button>
-                    {{#if fromDiagramm}} <button id="ok-load-ontology-owlgred" type="button" class="btn btn-primary">Upload from diagramm</button>
-                    {{else}}<button id="ok-load-ontology-from-project-owlgred" type="button" class="btn btn-primary">Upload from project</button>{{/if}}
+                    <button type="button" class="btn btn-default" data-dismiss="modal">Cancel</button>
+                    {{#if fromDiagramm}}
+                    <button id="ok-load-ontology-owlgred" type="button" class="btn btn-primary">Synchronize diagram</button>
+                    {{else}}
+                    <button id="ok-load-ontology-from-project-owlgred" type="button" class="btn btn-primary">Upload ontology</button>
+                    {{/if}}
                 </div>
-            </div><!-- /.modal-content -->
-        </div><!-- /.modal-dialog -->
-    </div><!-- /.modal -->
-    <!-- End of modal -->
-
+            </div>
+        </div>
+    </div>
 </template>
-
-

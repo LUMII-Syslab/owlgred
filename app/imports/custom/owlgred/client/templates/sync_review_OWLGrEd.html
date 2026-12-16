@@ -1,0 +1,170 @@
+<template name="syncReviewOWLGrEd">
+    <style>
+        #owlgred-sync-review {
+            position: fixed;
+            inset: 0;
+            margin: auto;
+            width: 720px;
+            max-width: calc(100% - 24px);
+            padding: 0;
+            border: 0;
+            border-radius: 6px;
+            overflow: hidden;
+            background: transparent;
+            color: #344054;
+        }
+
+        #owlgred-sync-review::backdrop {
+            background: rgba(0, 0, 0, .5);
+        }
+
+        #owlgred-sync-review .modal-content {
+            margin: 0;
+        }
+
+        #owlgred-sync-review .modal-title,
+        #owlgred-sync-review .modal-body {
+            overflow-wrap: anywhere;
+        }
+
+        #owlgred-sync-review .owlgred-review-toolbar {
+            flex: 0 0 auto;
+            padding: 12px 24px;
+            border-bottom: 1px solid #d8e0e8;
+            font-size: 14px;
+        }
+
+        #owlgred-sync-review .owlgred-review-filters {
+            display: grid;
+            grid-template-columns: minmax(0, 1.4fr) repeat(2, minmax(0, 1fr));
+            gap: 8px 12px;
+        }
+
+        #owlgred-sync-review [hidden] {
+            display: none;
+        }
+
+        #owlgred-sync-review .owlgred-review-filters label {
+            min-width: 0;
+            margin: 0;
+            font-size: 13px;
+        }
+
+        #owlgred-sync-review .owlgred-review-filters .form-control {
+            margin-top: 3px;
+        }
+
+        #owlgred-sync-review .owlgred-review-counts {
+            margin: 8px 0 0;
+            font-variant-numeric: tabular-nums;
+        }
+
+        @media (max-width: 580px) {
+            #owlgred-sync-review .owlgred-review-toolbar {
+                padding: 10px 16px;
+            }
+
+            #owlgred-sync-review .owlgred-review-filters {
+                grid-template-columns: repeat(2, minmax(0, 1fr));
+            }
+
+            #owlgred-sync-review .owlgred-review-filters label:first-child {
+                grid-column: 1 / -1;
+            }
+        }
+    </style>
+  <dialog id="owlgred-sync-review" aria-labelledby="owlgred-sync-review-title"
+          aria-describedby="owlgred-sync-review-summary">
+    <form class="modal-content" method="dialog">
+      <header class="modal-header">
+        <button type="button" class="close owlgred-review-cancel" aria-label="Close">×</button>
+        <h4 id="owlgred-sync-review-title" class="modal-title">{{title}}</h4>
+      </header>
+
+      <div class="owlgred-review-toolbar">
+        {{#if refreshed}}
+          <p class="alert alert-warning">The diagram or its settings changed. Review the refreshed plan before continuing.</p>
+        {{/if}}
+        <p id="owlgred-sync-review-summary">{{summary}}</p>
+        {{#if planned}}
+          <p>{{planned}}</p>
+        {{/if}}
+        <div class="owlgred-review-filters">
+          <label>
+            Entity
+            <input id="owlgred-review-entity" class="form-control" type="search" placeholder="Name or IRI" autocomplete="off">
+          </label>
+          <label>
+            Axiom type
+            <select id="owlgred-review-type" class="form-control">
+              <option value="">All types</option>
+              {{#each types}}
+                <option value="{{this}}">{{this}}</option>
+              {{/each}}
+            </select>
+          </label>
+          <label>
+            Available action
+            <select id="owlgred-review-action" class="form-control">
+              <option value="">Any action</option>
+              {{#each actions}}
+                <option value="{{value}}">{{label}}</option>
+              {{/each}}
+            </select>
+          </label>
+        </div>
+        <p class="owlgred-review-counts" role="status"></p>
+      </div>
+
+      <div class="modal-body">
+        <p class="owlgred-review-empty" hidden>No changes match these filters.</p>
+        <div class="owlgred-review-rows">
+          {{#each rows}}
+            <section class="owlgred-sync-group">
+              <h3 id="{{headingId}}" class="owlgred-group-title">{{title}}</h3>
+              {{#if description}}
+                <p id="{{descriptionId}}">{{description}}</p>
+              {{/if}}
+              {{#if reason}}
+                <p>{{reason}}</p>
+              {{/if}}
+              {{#each details}}
+                {{#if paragraph}}
+                  <p>{{paragraph}}</p>
+                {{/if}}
+                {{#if items.length}}
+                  <ul>
+                    {{#each items}}
+                      <li>
+                        {{text}}
+                        {{#if children.length}}
+                          <ul>
+                            {{#each children}}
+                              <li>{{this}}</li>
+                            {{/each}}
+                          </ul>
+                        {{/if}}
+                      </li>
+                    {{/each}}
+                  </ul>
+                {{/if}}
+              {{/each}}
+              {{#if hasAction}}
+                <select class="form-control owlgred-review-choice"
+                        aria-labelledby="{{headingId}}" aria-describedby="{{descriptionId}}">
+                  <option value="keep">Keep</option>
+                  <option value="{{action}}">{{actionLabel}}</option>
+                </select>
+              {{/if}}
+            </section>
+          {{/each}}
+        </div>
+      </div>
+
+      <footer class="modal-footer">
+        <button type="button" class="btn btn-default owlgred-review-cancel" autofocus>Cancel</button>
+        <button type="submit" class="btn btn-primary">OK</button>
+      </footer>
+    </form>
+  </dialog>
+</template>

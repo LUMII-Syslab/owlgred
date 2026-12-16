@@ -2,7 +2,7 @@ import { Template } from 'meteor/templating';
 import { ReactiveVar } from 'meteor/reactive-var';
 import { Interpreter } from '../../../../client/lib/interpreter.js';
 import { Compartments, CompartmentTypes, Elements } from '../../../../db/platform/collections.js';
-import { Create_OWLGrEd_Element } from '../js/OWLGrEd_Element.js';
+import { Create_OWLGrEd_Element } from '../js/shared/OWLGrEd_Element.js';
 import { Dialog } from '/imports/platform/client/js/interpretator/Dialog'
 import { Utilities } from '../../../../platform/client/js/utilities/utils.js'
 

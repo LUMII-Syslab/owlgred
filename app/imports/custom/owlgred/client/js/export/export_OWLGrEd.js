@@ -1,15 +1,15 @@
 import { Interpreter } from '/imports/client/lib/interpreter'
-import { connectedAnnotationExportValue } from '../connectedAnnotation_OWLGrEd.js';
+import { connectedAnnotationExportValue } from '../shared/connectedAnnotation_OWLGrEd.js';
 import { Utilities } from '/imports/platform/client/js/utilities/utils.js'
 import { Elements, ElementTypes, Diagrams, Compartments } from '/imports/db/platform/collections'
 import { Dialog } from '/imports/platform/client/js/interpretator/Dialog'
 import * as class_expression_grammar_parser_OWLGrEd from '/imports/custom/owlgred/client/js/grammars/class_expression_grammar_parser_OWLGrEd.js'
 import * as data_range_grammar_parser_OWLGrEd from '/imports/custom/owlgred/client/js/grammars/data_range_grammar_parser_OWLGrEd.js'
 import * as export_grammar_parser_OWLGrEd from '/imports/custom/owlgred/client/js/grammars/export_grammar_parser_OWLGrEd.js'
-import { Create_OWLGrEd_Element } from '../OWLGrEd_Element.js';
+import { Create_OWLGrEd_Element } from '../shared/OWLGrEd_Element.js';
 import {generateN3Syntax} from './export_N3_OWLGrEd.js'
 import {generateFunctionalSyntax, functionalBuiltInPrefixes} from './export_FunctionalSyntax_OWLGrEd.js';
-import { annotationPropertyEndpointInput, annotationPropertyEndpointIri } from '../annotationPropertyEndpoints_OWLGrEd.js';
+import { annotationPropertyEndpointInput, annotationPropertyEndpointIri } from '../shared/annotationPropertyEndpoints_OWLGrEd.js';
 
 
 let generateAxiom = true;
@@ -142,7 +142,6 @@ async function saveOntologyInFormatOwlgred(rdf12 = false, functionalSyntax = fal
 
       const elemOWLGrEd = await Create_OWLGrEd_Element(elem_namespace[namespaceElem]);
       const dafaultNamespace = await elemOWLGrEd.getCompartmentValue("Dafault Namespace") || "http://owlgred.lumii.lv/web/2026#";
-      if(dafaultNamespace) ontology.Ontology.iri = dafaultNamespace;
       if(typeof dafaultNamespace !== "undefined" && dafaultNamespace !== null && dafaultNamespace !== "")namespaceTable[":"]=dafaultNamespace;
       const namespaces = await elemOWLGrEd.getMultiCompartmentSubCompartmentValues("Namespaces declarations",  [{title:"Prefix",name:"Prefix"},
         {title:"Namespace",name:"Namespace"}]);
@@ -151,9 +150,10 @@ async function saveOntologyInFormatOwlgred(rdf12 = false, functionalSyntax = fal
        }
     }
 	if(elem_namespace.length === 0){
-		ontology.Ontology.iri = "http://owlgred.lumii.lv/web/2026#";
 		namespaceTable[":"]="http://owlgred.lumii.lv/web/2026#";
 	}
+	// The imported ontology declaration and the diagram namespace can use different IRIs.
+	ontology.Ontology.iri = diagram.owlGrEdImportSource?.source?.ontology?.iri || namespaceTable[":"];
 	if ((!rdf12 && !functionalSyntax) || !namespaceTable.ex) namespaceTable.ex="http://lumii.lv/2011/1.0/extended#";
 	if (functionalSyntax) {
 		namespaceTable = {...namespaceTable, ...functionalBuiltInPrefixes};

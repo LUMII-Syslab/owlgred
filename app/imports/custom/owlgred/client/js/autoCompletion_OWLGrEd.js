@@ -2,7 +2,7 @@ import { Interpreter } from '../../../../client/lib/interpreter.js'
 import { Elements, ElementTypes, CompartmentTypes, Compartments } from '../../../../db/platform/collections.js'
 import { Dialog } from '../../../../platform/client/js/interpretator/Dialog.js'
 
-import { Create_OWLGrEd_Element } from './OWLGrEd_Element.js'
+import { Create_OWLGrEd_Element } from './shared/OWLGrEd_Element.js'
 
 import * as class_expression_grammar_completion_parser_OWLGrEd from './grammars/class_expression_grammar_completion_parser_OWLGrEd.js'
 import * as data_range_grammar_completion_parser_OWLGrEd from './grammars/data_range_grammar_completion_parser_OWLGrEd.js'

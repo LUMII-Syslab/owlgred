@@ -174,9 +174,9 @@ PN_CHARS_BASE
 PN_CHARS
   = [A-Za-z0-9_\-\x80-\xD6\xD8-\xF6\xF8-\xFF]
 
-/* quotedStringChars = [\1-\33] / [\35-\91] / [\93-\255]  (excludes " (0x22) and \ (0x5C)) */
+/* Unescaped characters exclude double quote and backslash. */
 QUOTED_STRING_CHARS
-  = [\x01-\x21\x23-\x5B\x5D-\xFF]
+  = [^"\\]
 
 /* langTagChars = [A-Z] / [a-z] / '-' */
 LANG_TAG_CHARS

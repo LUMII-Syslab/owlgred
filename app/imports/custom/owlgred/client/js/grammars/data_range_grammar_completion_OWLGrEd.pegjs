@@ -251,7 +251,7 @@ PN_CHARS
   = [A-Za-z0-9_\-\x80-\xD6\xD8-\xF6\xF8-\xFF]
 
 QUOTED_STRING_CHARS
-  = [\x01-\x21\x23-\x5B\x5D-\xFF]
+  = [^"\\]
 
 LANG_TAG_CHARS
   = [A-Za-z\-]

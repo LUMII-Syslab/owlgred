@@ -1,7 +1,7 @@
-import { Interpreter } from '../../../../client/lib/interpreter'
-import { Projects, Diagrams, Elements, ElementTypes, Compartments, CompartmentTypes } from '../../../../db/platform/collections'
-import { Utilities } from '../../../../platform/client/js/utilities/utils.js'
-import { Dialog } from '../../../../platform/client/js/interpretator/Dialog';
+import { Interpreter } from '../../../../../client/lib/interpreter'
+import { Projects, Diagrams, Elements, ElementTypes, Compartments, CompartmentTypes } from '../../../../../db/platform/collections'
+import { Utilities } from '../../../../../platform/client/js/utilities/utils.js'
+import { Dialog } from '../../../../../platform/client/js/interpretator/Dialog';
 
 async function Create_New_OWLGrEd_Element(location, elementType, isLine, source, target) {
   const activeDiagram = await Diagrams.findOneAsync({_id:Session.get("activeDiagram")});

@@ -1,28 +1,76 @@
-import { DiagramTypes, ElementTypes, CompartmentTypes, Projects, Diagrams, Elements, Compartments } from '/imports/db/platform/collections'
-
+import { Random } from 'meteor/random';
+import { DiagramTypes, ElementTypes, CompartmentTypes, Versions, Diagrams, Elements, Compartments, DiagramLogs } from '/imports/db/platform/collections'
+import { isBuiltInDatatype } from './builtInDatatypes_OWLGrEd.js';
+import './readImportAxiomInventory_OWLGrEd.js';
 
 Meteor.methods({
 	importOntologyOWLGrEd: async function(list, ontology, ontologyName, importSettings) {
 
 		var user_id = Meteor.userId();
 
-        let project = await Projects.findOneAsync({_id: list.projectId,});
-        if (!project) {
-         console.error("No Project");
-         return;
+        const version = await Versions.findOneAsync({_id: list.versionId, projectId: list.projectId});
+        if (!version?.toolId || !version.toolVersionId) {
+            throw new Meteor.Error('owlgred-import-missing-tool-version',
+                'The selected project version has no tool configuration.');
         }
 
-        let tool_id = project.toolId;
+        // Match the tool version used by the diagram editor's publications.
+        const diagram_type = await DiagramTypes.findOneAsync({
+            name: 'Seed',
+            toolId: version.toolId,
+            versionId: version.toolVersionId
+        });
+        if (!diagram_type) {
+            throw new Meteor.Error('owlgred-import-missing-diagram-type',
+                'The selected project version has no OWLGrEd Seed diagram type.');
+        }
 
-		let diagram_type = await DiagramTypes.findOneAsync({name: "Seed", toolId: tool_id,});
-		if (!diagram_type) {
-			console.error("No diagram type");
-			return;
+		// Keep the import source for provenance and synchronization before rendering
+		// mutates the ontology. Exports read the active diagram.
+		if (!ontology || typeof ontology !== 'object' || Array.isArray(ontology)) {
+			throw new Error('OWLGrEd import needs a structured ontology DTO');
 		}
+		const importSourceJSON = JSON.stringify(ontology);
+		if (typeof importSourceJSON !== 'string') {
+			throw new Error('OWLGrEd could not serialize the ontology import source');
+		}
+		// Mongo has a 16 MiB BSON-document limit. Reject too-large snapshots before
+		// creating ANY diagram, instead of silently dropping axioms or leaving a
+		// partly-created diagram. Keep substantial headroom for diagram metadata.
+		let importSourceBytes = 0;
+		for (const ch of importSourceJSON) {
+			const cp = ch.codePointAt(0);
+			importSourceBytes += cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4;
+			if (importSourceBytes > 8 * 1024 * 1024) {
+				throw new Error('OWLGrEd source DTO exceeds safe per-diagram snapshot limit; import rejected before writes');
+			}
+		}
+		const originalImportDTO = JSON.parse(importSourceJSON);
+        const inventoryDisabled = importSettings?.keepUnsupportedAxioms === false &&
+            importSettings?.keepUnvisualizedAxioms !== true;
+        const inventory = inventoryDisabled ? undefined : originalImportDTO.importAxiomInventory;
+        delete originalImportDTO.importAxiomInventory;
+
+        // v0.12: refuse structurally invalid DTOs before any database insert.
+        const isRecordV12 = v => v !== null && typeof v === 'object' && !Array.isArray(v);
+        if (!isRecordV12(ontology.prefixes) ||
+            !Object.values(ontology.prefixes).every(v => typeof v === 'string') ||
+            !isRecordV12(ontology.ontology) ||
+            !(isRecordV12(ontology.ontology.annotations) || Array.isArray(ontology.ontology.annotations))) {
+            throw new Error('OWLGrEd import requires prefixes and ontology.annotations records');
+        }
 
 		let ontologyPrefixes = ontology.prefixes;
 
 		let diagram_object = {name: ontologyName,
+				owlGrEdImportSource: {
+					schemaVersion: 1,
+					format: 'owlgred-ontology-import-dto',
+					serializedUtf8Bytes: importSourceBytes,
+					source: originalImportDTO,
+                    ...(inventory ? {axiomInventory: inventory} : {}),
+                    ...(inventoryDisabled ? {axiomInventoryDisabled: true} : {})
+				},
 								diagramTypeId: diagram_type._id,
 								style: diagram_type.style,
 								createdAt: new Date(),
@@ -39,14 +87,86 @@ Meteor.methods({
                                 // description: "add dascription"
 							};
 
-        let new_diagram_id = await Diagrams.insertAsync(diagram_object);
-		let element_map = {};
+        // Stage the graph under a fresh ID. The project list and diagram
+        // publications cannot open the diagram until its document exists.
+        const new_diagram_id = Random.id();
+        try {
+		// v0.14: RDF IRIs are NOT globally unique graphical element identifiers.
+		// Keep independent entity-kind lookup spaces. A property definition and
+		// any number of assertions may share the same property IRI.
+		// Anonymous helper elements are still referenced by their actual DB IDs.
+        const axiomRecords = ontology.graphicalAxiomAnnotations ?? [];
+        const symmetricAxioms = new Set(['EquivalentClasses','DisjointClasses','SameIndividual','DifferentIndividuals']);
+        const operandKey = (type, operands) => JSON.stringify(symmetricAxioms.has(type) ? [...operands].sort() : operands);
+        const rowsFor = (type, operands, property) => {
+            const matching = axiomRecords.filter(record => record.type === type && record.property === property);
+            const exact = matching.filter(record => operandKey(type,record.operands) === operandKey(type,operands));
+            if (exact.length || operands.length < 3 || !['EquivalentClasses','SameIndividual'].includes(type))
+                return exact.flatMap(record => record.rows);
+            // The OWL RDF mapping writes these n-ary axioms as a chain.
+            // Use a group compartment only when every member is connected
+            // by edges carrying the same annotations.
+            const signatures = new Map();
+            for (const record of matching) {
+                if (record.operands.length !== 2 || !record.operands.every(member => operands.includes(member))) continue;
+                const signature = JSON.stringify(record.rows.map(row=>JSON.stringify(row)).sort());
+                if (!signatures.has(signature)) signatures.set(signature,{rows:record.rows, edges:[]});
+                signatures.get(signature).edges.push(record.operands);
+            }
+            for (const {rows,edges} of signatures.values()) {
+                const reached = new Set([operands[0]]);
+                let previous;
+                do {
+                    previous = reached.size;
+                    for (const [left,right] of edges) {
+                        if (reached.has(left) || reached.has(right)) {
+                            reached.add(left);
+                            reached.add(right);
+                        }
+                    }
+                } while (reached.size > previous);
+                if (reached.size === operands.length) return rows;
+            }
+            return [];
+        };
+        const writeAxiomAnnotations = async (id, elementType, type, operands, property) => {
+            const rows = rowsFor(type,operands,property);
+            const compartments = {diagram_id:new_diagram_id, diagram_type_id:diagram_type._id,
+                projectId:list.projectId, versionId:list.versionId, element_id:id, element_type_id:elementType._id};
+            const seen = new Set();
+            for (const row of rows) {
+                const signature = JSON.stringify(row);
+                if (seen.has(signature)) continue;
+                seen.add(signature);
+                await addCompartmentSubCompartments2(compartments,'Annotation',row);
+            }
+        };
+        const preserveAnnotatedPairs = (type, groups) => {
+            const existing = new Set(groups.map(members=>operandKey(type,members)));
+            return [...groups,...axiomRecords.flatMap(record=>{
+                if (record.type !== type || record.operands.length !== 2) return [];
+                const key = operandKey(type,record.operands);
+                if (existing.has(key) || !groups.some(group=>group.length > 2 &&
+                    record.operands.every(member=>group.includes(member)))) return [];
+                const represented = groups.some(group=>group.length > 2 &&
+                    record.operands.every(member=>group.includes(member)) &&
+                    record.rows.every(row=>rowsFor(type,group).some(value=>JSON.stringify(value)===JSON.stringify(row))));
+                if (represented) return [];
+                existing.add(key);
+                return [record.operands];
+            })];
+        };
+		let element_map = Object.create(null);
+		const classElementIdsV14 = Object.create(null);
+		const individualElementIdsV14 = Object.create(null);
+		const objectPropertyElementIdsV14 = Object.create(null);
+        const objectPropertyBoxIds = Object.create(null);
+		const dataPropertyElementIdsV14 = Object.create(null);
 
 		//Namespaces
 		let elemType = await ElementTypes.findOneAsync({name: "Namespaces", diagramTypeId: diagram_type._id});
 		if (!elemType) {
-			console.error("No Namespaces type");
-			return;
+			throw new Error("No Namespaces type");
 		}
 
 		let namespaceStyle = elemType["styles"][0];
@@ -68,8 +188,6 @@ Meteor.methods({
 		for (const iri in prefixes) {
 			if(iri === "") {
 				await add_one_compartment(listForCompartment, "Dafault Namespace", prefixes[iri], "Default: <"+ prefixes[iri] + ">");
-				let diagram = await Diagrams.findOneAsync({_id:new_diagram_id});
-				diagram.name = prefixes[iri];
 			}
 			else {
 				await addCompartmentSubCompartments2(listForCompartment, "Namespaces declarations",[
@@ -81,22 +199,17 @@ Meteor.methods({
 		//Annotation 
 		elemType = await ElementTypes.findOneAsync({name: "Annotation", diagramTypeId: diagram_type._id});
 		if (!elemType) {
-			console.error("No Class type");
-			return;
+			throw new Error("No Class type");
 		}
 		for (const key of Object.keys(ontology.ontology.annotations)) {
 			const item = ontology.ontology.annotations[key];
 
-			if (element_map[key]) {
-				console.error("Key already exists", key, element_map);
-				continue;
-			}
-			
+			// Distinct annotation records are not looked up as element endpoints.
+			// Do not suppress one because another OWL entity has the same IRI.
 			let elemStyle = elemType["styles"][0];
 			let object = await Create_New_OWLGrEd_Element(list, elemType, diagram_type, new_diagram_id, elemStyle, false)
 
 			let new_box_id = await Elements.insertAsync(object);
-			element_map[key] = new_box_id;
 
 			let listForCompartment = {
 				diagram_id: new_diagram_id,
@@ -117,146 +230,58 @@ Meteor.methods({
 		// Class
 		elemType = await ElementTypes.findOneAsync({name: "Class", diagramTypeId: diagram_type._id});
 		if (!elemType) {
-			console.error("No Class type");
-			return;
+			throw new Error("No Class type");
 		}
-		let classifiersList = {};
-		if(importSettings?.showAsClassifiers === true && (importSettings?.showAsClassifiersSKOS === true || importSettings?.showAsClassifiersSKOSIndividualEnumeration === true)){
-			if(ontology.classes["http://www.w3.org/2004/02/skos/core#Concept"] && ontology.classes["http://www.w3.org/2004/02/skos/core#ConceptScheme"]){
-				
-				let elemTypeC = await ElementTypes.findOneAsync({name: "Classifier", diagramTypeId: diagram_type._id});
-				if (!elemTypeC) {
-					console.error("No Classifier type");
-					return;
-				}
-				let elemStyle = elemTypeC["styles"][0];
-				let skosConceptScheme = ontology.classes["http://www.w3.org/2004/02/skos/core#ConceptScheme"];
-				let skosConceptSchemeInstances = skosConceptScheme["instances"];
-				
-				let instancesToBeRemoved = [];
-				
-				
-				for(let i = 0; i < skosConceptSchemeInstances.length; i++){
-					let object = await Create_New_OWLGrEd_Element(list, elemTypeC, diagram_type, new_diagram_id, elemStyle, false)
-					classifiersList[skosConceptSchemeInstances[i]] = object;
-					
-					let new_box_id = await Elements.insertAsync(object);
-					element_map[new_box_id] = new_box_id;
-					classifiersList[skosConceptSchemeInstances[i]]._id = new_box_id;
-					let listForCompartment = {
-						diagram_id: new_diagram_id,
-						diagram_type_id: diagram_type._id,
-						projectId: list.projectId,
-						versionId: list.versionId,
-						element_id: new_box_id,
-						element_type_id: elemTypeC._id
-					}
-					instancesToBeRemoved.push(skosConceptSchemeInstances[i]);
-					const item = ontology.classes[skosConceptSchemeInstances[i]] || ontology.classes[skosConceptSchemeInstances[i].substring(0, skosConceptSchemeInstances[i].length-13)];
-									
-					if(item && importSettings?.showAsClassifiersSKOSIndividualEnumeration === true && item.definitionExpression !== null && item.equivalentClasses.length === 1 && parseUnquotedListExpression(item.equivalentClasses[0][0]["value"]).length >0){
-						await add_one_compartment(listForCompartment, "Label", "<<Individual enumeration + SKOS>>", "<<Classifier vocabulary>>")
-						await add_one_compartment(listForCompartment, "ExportMode", "Individual enumeration + SKOS", "Individual enumeration + SKOS")
-					} else 
-					{
-						await add_one_compartment(listForCompartment, "Label", "<<SKOS vocabulary>>", "<<SKOS vocabulary>>")
-						await add_one_compartment(listForCompartment, "ExportMode", "SKOS vocabulary", "SKOS vocabulary")
-					}
-					//Name
-					let clName = iriToLocalName(skosConceptSchemeInstances[i])
-					if (clName.endsWith("ConceptScheme")) {
-						clName =  clName.substring(0, clName.length-13);
-					}
-					await add_one_compartment(listForCompartment, "Name", clName, clName)
-					await setHorizontalLine(listForCompartment, "HorizontalLine1")
-					
-					let opa = ontology.objectPropertyAssertions;
 
-					for(let o = 0; o < opa.length; o++){
-						if(typeof opa[o] != "undefined" && opa[o]["iri"] === "http://www.w3.org/2004/02/skos/core#inScheme" && opa[o]["target"] === skosConceptSchemeInstances[i]){
-							instancesToBeRemoved.push(opa[o]["source"]);
-							await addCompartmentSubCompartments2(listForCompartment, "Values",[
-								{name:"Name",value:iriToLocalName(opa[o]["source"])},
-							])
-							
-							delete opa[o];
-						}
-						
-					}
-					
-					// removeIndividualsByInstances(ontology.individuals, item.instances);
-					// ontology = moveObjectPropertiesWithClassRangeToDataProperties(ontology);
-				}
-				removeIndividualsByInstances(ontology.individuals, instancesToBeRemoved);
-				
-			}
-			delete ontology.classes["http://www.w3.org/2004/02/skos/core#Concept"];
-			delete ontology.classes["http://www.w3.org/2004/02/skos/core#ConceptScheme"];
-			delete ontology.objectProperties["http://www.w3.org/2004/02/skos/core#inScheme"];
-		}
-	  let createClasses = true;
-	  if(createClasses){
-		for (const key of Object.keys(ontology.classes)) {
-		  const item = ontology.classes[key];
-		  if(importSettings?.showAsClassifiers === true && (importSettings?.showAsClassifiersIndividualEnumeration === true || importSettings?.showAsClassifiersSKOSIndividualEnumeration === true) && item.definitionExpression !== null && item.equivalentClasses.length === 1 && parseUnquotedListExpression(item.equivalentClasses[0][0]["value"]).length >0){
-				if(item.superClasses.length === 0 && item.disjointWith.length === 0 && item.dataProperties.length === 0 && item.restrictions.length === 0 && item.keys.length === 0 && item.complementOf.length === 0){
-					
-					if(importSettings?.showAsClassifiersSKOSIndividualEnumeration === true && (classifiersList[item.iri] || classifiersList[item.iri+"ConceptScheme"])) {
-						let cl = classifiersList[item.iri] || classifiersList[item.iri+"ConceptScheme"];
-						
-						
-					} else{
-					
-						let classifValues = parseUnquotedListExpression(item.equivalentClasses[0][0]["value"]);
-						let elemTypeC = await ElementTypes.findOneAsync({name: "Classifier", diagramTypeId: diagram_type._id});
-						if (!elemTypeC) {
-							console.error("No Classifier type");
-							return;
-						}
-						let elemStyle = elemTypeC["styles"][0];
-						let object = await Create_New_OWLGrEd_Element(list, elemTypeC, diagram_type, new_diagram_id, elemStyle, false)
-						let new_box_id = await Elements.insertAsync(object);
-						element_map[new_box_id] = new_box_id;
+        const classifierViews = ontology.classifierViews ?? [];
+        const {classes: classifierClasses, datatypes: classifierDatatypes} = projectClassifierViews(ontology, classifierViews, importSettings);
+        if (classifierViews.length) {
+            const classifierType = await ElementTypes.findOneAsync({name: 'Classifier', diagramTypeId: diagram_type._id});
+            if (!classifierType) throw new Error('No Classifier type');
+            const labels = {
+                'Datatype enumeration (DataOneOf)': '<<Datatype classifier>>',
+                'Individual enumeration': '<<Classifier>>',
+                'SKOS vocabulary': '<<SKOS vocabulary>>',
+                'Individual enumeration + SKOS': '<<Classifier vocabulary>>'
+            };
+            for (const view of classifierViews) {
+                const box = await Create_New_OWLGrEd_Element(list, classifierType, diagram_type,
+                    new_diagram_id, classifierType.styles[0], false);
+                const id = await Elements.insertAsync(box);
+                element_map[id] = id;
+                const compartments = {diagram_id: new_diagram_id, diagram_type_id: diagram_type._id,
+                    projectId: list.projectId, versionId: list.versionId, element_id: id,
+                    element_type_id: classifierType._id};
+                const displayName = iriToPrefixed(view.iri, ontologyPrefixes);
+                await add_one_compartment(compartments, 'Name', displayName, displayName);
+                await add_one_compartment(compartments, 'Label', labels[view.mode], labels[view.mode]);
+                await add_one_compartment(compartments, 'ExportMode', view.mode, view.mode);
+                await setHorizontalLine(compartments, 'HorizontalLine1');
+                for (const value of view.values) {
+                    const name = classifierDatatypes.has(view.iri) ? value : iriToPrefixed(value, ontologyPrefixes);
+                    await addCompartmentSubCompartments2(compartments, 'Values', [{name: 'Name', value: name}]);
+                }
+                await setHorizontalLine(compartments, 'HorizontalLine2');
+                if (classifierClasses.has(view.iri)) {
+                    await add_one_compartment(compartments, 'ClosedClassifier', 'true', '{closed}');
+                    await add_one_compartment(compartments, 'DifferentIndividuals', String(view.different),
+                        view.different ? '{different}' : '');
+                }
+            }
+        }
+        const showClassAnnotations = (importSettings?.showClassAnnotations ?? true) === true;
+        for (const [key, item] of Object.entries(ontology.classes)) {
+            if (classifierClasses.has(key)) continue;
 
-						let listForCompartment = {
-							diagram_id: new_diagram_id,
-							diagram_type_id: diagram_type._id,
-							projectId: list.projectId,
-							versionId: list.versionId,
-							element_id: new_box_id,
-							element_type_id: elemTypeC._id
-						}
-						await add_one_compartment(listForCompartment, "Label", "<<Classifier>>", "<<Classifier>>")
-						//Name
-						if(item.prefixed) await add_one_compartment(listForCompartment, "Name", item.prefixed, item.prefixed)
-						await setHorizontalLine(listForCompartment, "HorizontalLine1")
-						await add_one_compartment(listForCompartment, "ExportMode", "Individual enumeration", "Individual enumeration")
-						for(let v = 0; v < classifValues.length; v++){
-							await addCompartmentSubCompartments2(listForCompartment, "Values",[
-								{name:"Name",value:classifValues[v]},
-							])
-						}
-						await setHorizontalLine(listForCompartment, "HorizontalLine2")
-						await add_one_compartment(listForCompartment, "ClosedClassifier", "true", "{closed}")
-					}
-					removeIndividualsByInstances(ontology.individuals, item.instances);
-					removeIndividualListByClass(ontology.individualList, item.iri);
-
-					ontology = moveObjectPropertiesWithClassRangeToDataProperties(ontology, item.iri);
-				}
-		  } else{
-			
-			
-			if (element_map[key]) {
-				console.error("Key already exists", key, element_map);
-				continue;
+			if (classElementIdsV14[key]) {
+				throw new Error('Duplicate Class IRI during import: ' + key);
 			}
 
             let elemStyle = elemType["styles"][0];
 			let object = await Create_New_OWLGrEd_Element(list, elemType, diagram_type, new_diagram_id, elemStyle, false)
 
 			let new_box_id = await Elements.insertAsync(object);
-			element_map[key] = new_box_id;
+			classElementIdsV14[key] = new_box_id;
 
 			let listForCompartment = {
 				diagram_id: new_diagram_id,
@@ -273,59 +298,51 @@ Meteor.methods({
 			await setHorizontalLine(listForCompartment, "HorizontalLine1")
 
 			//Comment
-			if(item.comment) await add_one_compartment(listForCompartment, "Comment", item.comment, item.comment)
+			if (showClassAnnotations && item.comment) await add_one_compartment(listForCompartment, "Comment", item.comment, item.comment)
 
+			// Every RDF label is an independent lexical/language pair. A single
+			// display label is only a fallback if no structured labels[] are present.
+			const classLabelLiterals = !showClassAnnotations ? [] : (Array.isArray(item.labels) && item.labels.length)
+				? item.labels.map(l => ({value: String(l.v ?? l.value ?? ''), lang: String(l.lang ?? '')}))
+				: (item.label ? [{value: String(item.label), lang: ''}] : []);
 			//Annotations
-			if((importSettings?.showClassAnnotationsType_graph ?? true) === true){
+			if (showClassAnnotations && (importSettings?.showClassAnnotationsType_graph ?? true) === true) {
 			  let elemTypeAn = await ElementTypes.findOneAsync({name: "Annotation", diagramTypeId: diagram_type._id});
 			  if (!elemTypeAn) {
-					console.error("No Class type");
-					return;
+					throw new Error("No Class type");
 			  }
 			  let elemStyleAn = elemTypeAn["styles"][0];
 			  
 			  let elemTypeAnC = await ElementTypes.findOneAsync({name: "Connector", diagramTypeId: diagram_type._id});
 				if (!elemTypeAnC) {
-					console.error("No Class type");
-					return;
+					throw new Error("No Class type");
 				}
 			  let elemStyleAnC = elemTypeAnC["styles"][0];
 			  let line_layoutSettings = ( elemStyleAnC.layoutSettings !== undefined) ?  elemStyleAnC.layoutSettings : {};
 			  
-			  //Label
-			  if(item.label) {
-					const itemAn = item.label;
-					let object = await Create_New_OWLGrEd_Element(list, elemTypeAn, diagram_type, new_diagram_id, elemStyleAn, false)
+			  // All literal labels are drawn as Annotation boxes connected to this class.
+			  for(const labelLiteral of classLabelLiterals) {
+				let object = await Create_New_OWLGrEd_Element(list, elemTypeAn, diagram_type, new_diagram_id, elemStyleAn, false);
+				let new_box_id_An = await Elements.insertAsync(object);
+				element_map[new_box_id_An] = new_box_id_An;
+				let listForCompartmentAn = {
+					diagram_id: new_diagram_id,
+					diagram_type_id: diagram_type._id,
+					projectId: list.projectId,
+					versionId: list.versionId,
+					element_id: new_box_id_An,
+					element_type_id: elemTypeAn._id
+				};
+				await add_one_compartment(listForCompartmentAn, 'AnnotationType', 'label', '<<label>>');
+				await add_one_compartment(listForCompartmentAn, 'Value', labelLiteral.value, 'Value: "' + labelLiteral.value + '"');
+				if (labelLiteral.lang) await add_one_compartment(listForCompartmentAn, 'Language', labelLiteral.lang, 'Language: ' + labelLiteral.lang);
+				let objectC = await Create_New_OWLGrEd_Element(list, elemTypeAnC, diagram_type, new_diagram_id, elemStyleAnC, true, new_box_id_An, new_box_id, line_layoutSettings);
+				let new_line_id_An = await Elements.insertAsync(objectC);
+				element_map[new_line_id_An] = new_line_id_An;
+			  }
 
-					let new_box_id_An = await Elements.insertAsync(object);
-					element_map[new_box_id_An] = new_box_id_An;
-
-					let listForCompartmentAn = {
-						diagram_id: new_diagram_id,
-						diagram_type_id: diagram_type._id,
-						projectId: list.projectId,
-						versionId: list.versionId,
-						element_id: new_box_id_An,
-						element_type_id: elemTypeAn._id
-					}
-					
-					//Type
-					await add_one_compartment(listForCompartmentAn, "AnnotationType", "Label", "<<Label>>");
-					//Value
-					await add_one_compartment(listForCompartmentAn, "Value", item.label, 'Value: "'+item.label + '"');
-					
-				    let objectC = await Create_New_OWLGrEd_Element(list, elemStyleAnC, diagram_type, new_diagram_id, elemStyleAnC, true, new_box_id_An, new_box_id, line_layoutSettings);
-
-				    let new_line_id_An = await Elements.insertAsync(objectC);
-				    element_map[new_line_id_An] = new_line_id_An;
-					
-			  }	
-
-			  
-			  for(let i = 0; i < item.annotations.length; i++){
-
-				const itemAn = item.annotations[i];
-				if(itemAn !== null){
+			  for (const itemAn of item.annotations ?? []) {
+				if (itemAn?.[0] && itemAn[1]) {
 					let object = await Create_New_OWLGrEd_Element(list, elemTypeAn, diagram_type, new_diagram_id, elemStyleAn, false)
 
 					let new_box_id_An = await Elements.insertAsync(object);
@@ -345,37 +362,38 @@ Meteor.methods({
 					//Value
 					await add_one_compartment(listForCompartmentAn, "Value", itemAn[1].value, 'Value: "'+itemAn[1].value + '"');
 					// Language
-					if(itemAn[2].value !== "")await add_one_compartment(listForCompartmentAn, "Language", itemAn[2].value, 'Language: '+itemAn[2].value);
+					if (itemAn[2]?.value) await add_one_compartment(listForCompartmentAn, "Language", itemAn[2].value, 'Language: '+itemAn[2].value);
 					
 					
-				    let objectC = await Create_New_OWLGrEd_Element(list, elemStyleAnC, diagram_type, new_diagram_id, elemStyleAnC, true, new_box_id_An, new_box_id, line_layoutSettings);
+				    let objectC = await Create_New_OWLGrEd_Element(list, elemTypeAnC, diagram_type, new_diagram_id, elemStyleAnC, true, new_box_id_An, new_box_id, line_layoutSettings);
 
 				    let new_line_id_An = await Elements.insertAsync(objectC);
 				    element_map[new_line_id_An] = new_line_id_An;
 				}
 			  }
-			} else {
-			    //Label
-				if(item.label) {await addCompartmentSubCompartments2(listForCompartment, "Annotation",[
-					  {name:"AnnotationType",value:"Label"},
-					  {name:"Value",value:item.label},
-				 	  {name:"Language",value:""},
-					])
-				}	
-			  if(item.annotations){
-			    for(let i = 0; i < item.annotations.length; i++){
-			     await addCompartmentSubCompartments2(listForCompartment, "Annotation", item.annotations[i])
-			    }
+			} else if (showClassAnnotations) {
+			    // Label literals in text compartments, with each original language.
+				for(const labelLiteral of classLabelLiterals) {
+					await addCompartmentSubCompartments2(listForCompartment, 'Annotation', [
+						{name: 'AnnotationType', value: 'label'},
+						{name: 'Value', value: labelLiteral.value},
+						{name: 'Language', value: labelLiteral.lang}
+					]);
+				}
+			  for (const annotation of item.annotations ?? []) {
+				if (annotation?.[0] && annotation[1]) {
+				  await addCompartmentSubCompartments2(listForCompartment, "Annotation", annotation);
+				}
 			  }
 			}
 
-			//Attributes
-			for(let i = 0; i < item.dataProperties.length; i++){
-			   await addCompartmentSubCompartments2(listForCompartment, "Attributes", item.dataProperties[i])
+			// Qualified attributes have their own property boxes.
+			const attributeRows = item.dataProperties.filter(Array.isArray);
+			for (const row of attributeRows) {
+				await addCompartmentSubCompartments2(listForCompartment, "Attributes", row);
 			}
-
-			if(item.dataProperties.length>0){
-				await setHorizontalLine(listForCompartment, "HorizontalLine6")
+			if (attributeRows.length) {
+				await setHorizontalLine(listForCompartment, "HorizontalLine6");
 			}
 
 			//superClasses
@@ -436,8 +454,6 @@ Meteor.methods({
 			  }
 			}
 		  }
-		}
-	  }
 
 		//Super Classes as boxes
 		let superClasses = ontology.superClasses;
@@ -448,8 +464,7 @@ Meteor.methods({
 				// HorizontalFork
 				  elemType = await ElementTypes.findOneAsync({name: "HorizontalFork", diagramTypeId: diagram_type._id});
 				  if (!elemType) {
-						console.error("No HorizontalFork type");
-						return;
+						throw new Error("No HorizontalFork type");
 				  }
 
 				  let elemStyle = elemType["styles"][0];
@@ -463,14 +478,13 @@ Meteor.methods({
 				  // GeneralizationToFork
 				  elemType = await ElementTypes.findOneAsync({name: "GeneralizationToFork", diagramTypeId: diagram_type._id});
 				  if (!elemType) {
-						console.error("No GeneralizationToFork type");
-						return;
+						throw new Error("No GeneralizationToFork type");
 				  }
 
 				  elemStyle = elemType["styles"][0];
 				  let line_layoutSettings = ( elemType.layoutSettings !== undefined) ?  elemType.layoutSettings : {};
-				  if(element_map[iri]){
-					  let object = await Create_New_OWLGrEd_Element(list, elemType, diagram_type, new_diagram_id, elemStyle, true, element_map[horizontalFork_box_id], element_map[iri], line_layoutSettings);
+				  if(classElementIdsV14[iri]){
+					  let object = await Create_New_OWLGrEd_Element(list, elemType, diagram_type, new_diagram_id, elemStyle, true, element_map[horizontalFork_box_id], classElementIdsV14[iri], line_layoutSettings);
 
 					  let generalizationToFork_box_id = await Elements.insertAsync(object);
 					  element_map[generalizationToFork_box_id] = generalizationToFork_box_id;
@@ -478,7 +492,7 @@ Meteor.methods({
 					  
 					  if(importSettings?.showDisjointClassesMarkAtForks === true){
 						let res = containsSameArrayAndRemove(subClasses, ontology.allDisjointClasses);
-						if(res.found === true){
+						if(res.found === true && !rowsFor("DisjointClasses",subClasses).length){
 						  ontology.allDisjointClasses = res.list;
 					  
 						  let listForCompartmentAn = {
@@ -500,17 +514,17 @@ Meteor.methods({
 				  // AssocToFork
 				  elemType = await ElementTypes.findOneAsync({name: "AssocToFork", diagramTypeId: diagram_type._id});
 				  if (!elemType) {
-						console.error("No AssocToFork type");
-						return;
+						throw new Error("No AssocToFork type");
 				  }
 				  elemStyle = elemType["styles"][0];
 				  line_layoutSettings = ( elemType.layoutSettings !== undefined) ?  elemType.layoutSettings : {};
 
 				  for(let sc = 0; sc < subClasses.length; sc++){
-					  if( element_map[subClasses[sc]]){
-						  let object = await Create_New_OWLGrEd_Element(list, elemType, diagram_type, new_diagram_id, elemStyle, true, element_map[subClasses[sc]], element_map[horizontalFork_box_id], line_layoutSettings);
+					  if( classElementIdsV14[subClasses[sc]]){
+						  let object = await Create_New_OWLGrEd_Element(list, elemType, diagram_type, new_diagram_id, elemStyle, true, classElementIdsV14[subClasses[sc]], element_map[horizontalFork_box_id], line_layoutSettings);
 						  let new_line_id = await Elements.insertAsync(object);
 						  element_map[new_line_id] = new_line_id;
+                          await writeAxiomAnnotations(new_line_id,elemType,"SubClassOf",[subClasses[sc],iri]);
 					  } else {console.error("No sub class for GeneralizationToFork", subClasses[sc])}
 				  }
 			  
@@ -518,21 +532,21 @@ Meteor.methods({
 				  // Generalization
 				  elemType = await ElementTypes.findOneAsync({name: "Generalization", diagramTypeId: diagram_type._id});
 				  if (!elemType) {
-						console.error("No Generalization type");
-						return;
+						throw new Error("No Generalization type");
 				  }
 
 				  let elemStyle = elemType["styles"][0];
 				  let line_layoutSettings = ( elemType.layoutSettings !== undefined) ?  elemType.layoutSettings : {};
 				  
 				  for(let sc = 0; sc < subClasses.length; sc++){
-					if( element_map[subClasses[sc]] && element_map[iri]){
-					  let object = await Create_New_OWLGrEd_Element(list, elemType, diagram_type, new_diagram_id, elemStyle, true, element_map[subClasses[sc]], element_map[iri], line_layoutSettings);
+					if( classElementIdsV14[subClasses[sc]] && classElementIdsV14[iri]){
+					  let object = await Create_New_OWLGrEd_Element(list, elemType, diagram_type, new_diagram_id, elemStyle, true, classElementIdsV14[subClasses[sc]], classElementIdsV14[iri], line_layoutSettings);
 					  let new_line_id = await Elements.insertAsync(object);
 					  element_map[new_line_id] = new_line_id;
+                          await writeAxiomAnnotations(new_line_id,elemType,"SubClassOf",[subClasses[sc],iri]);
 					} else {
-						if(!element_map[iri]) console.error("No superclass for Generalization", iri);
-						if(!element_map[subClasses[sc]]) console.error("No sub class for Generalization", subClasses[sc]);
+						if(!classElementIdsV14[iri]) console.error("No superclass for Generalization", iri);
+						if(!classElementIdsV14[subClasses[sc]]) console.error("No sub class for Generalization", subClasses[sc]);
 					}
 				  }
 				  
@@ -540,23 +554,23 @@ Meteor.methods({
 
 			} else {
 			  // Generalization
-			  if( element_map[subClasses[0]] && element_map[iri]){
+			  if( classElementIdsV14[subClasses[0]] && classElementIdsV14[iri]){
 			    elemType = await ElementTypes.findOneAsync({name: "Generalization", diagramTypeId: diagram_type._id});
 			    if (!elemType) {
-					console.error("No Generalization type");
-					return;
+					throw new Error("No Generalization type");
 			    }
 		
 			    let elemStyle = elemType["styles"][0];
 			    let line_layoutSettings = ( elemType.layoutSettings !== undefined) ?  elemType.layoutSettings : {};
 
-			    let object = await Create_New_OWLGrEd_Element(list, elemType, diagram_type, new_diagram_id, elemStyle, true, element_map[subClasses[0]], element_map[iri], line_layoutSettings);
+			    let object = await Create_New_OWLGrEd_Element(list, elemType, diagram_type, new_diagram_id, elemStyle, true, classElementIdsV14[subClasses[0]], classElementIdsV14[iri], line_layoutSettings);
 
 			    let generalizationToFork_box_id = await Elements.insertAsync(object);
 			    element_map[generalizationToFork_box_id] = generalizationToFork_box_id;
+                await writeAxiomAnnotations(generalizationToFork_box_id,elemType,"SubClassOf",[subClasses[0],iri]);
 			  }else {
-				if(!element_map[iri]) console.error("No superclass for Generalization", iri);
-				if(!element_map[subClasses[0]]) console.error("No sub class for Generalization", subClasses[sc]);
+				if(!classElementIdsV14[iri]) console.error("No superclass for Generalization", iri);
+				if(!classElementIdsV14[subClasses[0]]) console.error("No sub class for Generalization", subClasses[sc]);
 			  }
 			}
 		}
@@ -564,8 +578,7 @@ Meteor.methods({
 		//Data Property
 		 elemType = await ElementTypes.findOneAsync({name: "DataProperty", diagramTypeId: diagram_type._id});
 		if (!elemType) {
-			console.error("No DataProperty type");
-			return;
+			throw new Error("No DataProperty type");
 		}
 
 		let elemStyle = elemType["styles"][0];
@@ -578,19 +591,18 @@ Meteor.methods({
 				let object = await Create_New_OWLGrEd_Element(list, elemType, diagram_type, new_diagram_id, elemStyle, false)
 				  
 				 let new_line_id = await Elements.insertAsync(object);
-				  element_map[key] = new_line_id;
+				  dataPropertyElementIdsV14[key] = new_line_id;
 				  
 				  // linePropertyClass
 				  let elemTypeLine = await ElementTypes.findOneAsync({name: "linePropertyClass", diagramTypeId: diagram_type._id});
 				  if (!elemTypeLine) {
-						console.error("No linePropertyClass type");
-						return;
+						throw new Error("No linePropertyClass type");
 				  }
 
 				  elemStyle = elemTypeLine["styles"][0];
 				  let line_layoutSettings = ( elemTypeLine.layoutSettings !== undefined) ?  elemTypeLine.layoutSettings : {};
 				  const d = item.domain[0];
-				  let objectLine = await Create_New_OWLGrEd_Element(list, elemTypeLine, diagram_type, new_diagram_id, elemStyle, true, element_map[d], new_line_id, line_layoutSettings);
+				  let objectLine = await Create_New_OWLGrEd_Element(list, elemTypeLine, diagram_type, new_diagram_id, elemStyle, true, classElementIdsV14[d], new_line_id, line_layoutSettings);
 
 				  let objectLine_id = await Elements.insertAsync(objectLine);
 				  element_map[objectLine_id] = objectLine_id;
@@ -604,6 +616,10 @@ Meteor.methods({
 					element_type_id: elemType._id
 				  }
 				  await add_one_compartment(listForCompartment, "Name", item.prefixed, item.prefixed)
+				  const range = !item.rangeExpressionIssue && (item.rangeExpression ||
+					(item.range.length === 1 && (getDatatypeLocalName(item.range[0]) ||
+					  iriToPrefixed(item.range[0], ontologyPrefixes))));
+				  if (range) await add_one_compartment(listForCompartment, "Range", range, "Range = " + range);
 				  await setHorizontalLine(listForCompartment, "HorizontalLine19")
 				  
 				  // SuperProperty
@@ -620,7 +636,7 @@ Meteor.methods({
 				}
 				// Label
 				if(item.label) {await addCompartmentSubCompartments2(listForCompartment, "Annotation",[
-				  {name:"AnnotationType",value:"Label"},
+				  {name:"AnnotationType",value:"label"},
 				  {name:"Value",value:item.label},
 				  {name:"Language",value:""},
 				 ])
@@ -643,52 +659,69 @@ Meteor.methods({
 		// Association
 		elemType = await ElementTypes.findOneAsync({name: "Association", diagramTypeId: diagram_type._id});
 		if (!elemType) {
-			console.error("No Line type");
-			return;
+			throw new Error("No Line type");
 		}
 
-		let assocStyles = elemType["styles"];
+		// Keep the correct metamodel element kind across qualified property boxes.
+		// A later Association must never inherit the prior ObjectProperty box type.
+		const associationTypeV141 = elemType;
+		const selfAssociationRouteIndexV141 = Object.create(null);
+		let assocStyles = associationTypeV141["styles"];
 		elemStyle = assocStyles.find(s => s.name === 'Association_direct');
 
         let line_layoutSettings = ( elemType.layoutSettings !== undefined) ?  elemType.layoutSettings : {};
-		if((importSettings?.showObjectProperties ?? true) === true && importSettings?.showObjectPropertiesType_graph === true){
-		  for (const key of Object.keys(ontology.objectProperties)) {
+		if((importSettings?.showObjectProperties ?? true) === true){
+		  // Stable graphical creation order independent of Turtle statement ordering.
+		  // Insert non-self properties first; follow with valid self-associations.
+		  // Use full IRI as a tie-breaker. Never use the property IRI as an
+		  // assertion-line ID or change the Class box endpoint lookup.
+		  const orderedObjectPropertyKeys = Object.keys(ontology.objectProperties).sort((a, b) => {
+		    const isSelf = (key) => {
+		      const prop = ontology.objectProperties[key];
+		      return Array.isArray(prop?.domain) && prop.domain.length === 1 &&
+		        Array.isArray(prop?.range) && prop.range.length === 1 &&
+		        prop.domain[0] === prop.range[0];
+		    };
+		    const x = Number(isSelf(a)) - Number(isSelf(b));
+		    return x || (a < b ? -1 : a > b ? 1 : 0);
+		  });
+		  for (const key of orderedObjectPropertyKeys) {
 			const item = ontology.objectProperties[key];
-			if(!item.handled && item.domain.length === 1 && item.range.length === 1 && element_map[item.domain[0]] && element_map[item.range[0]]){
+			if (!item.Qualifiers.length && importSettings?.showObjectPropertiesType_graph !== true) continue;
+			if(!item.handled && item.domain.length === 1 && item.range.length === 1 && classElementIdsV14[item.domain[0]] && classElementIdsV14[item.range[0]]){
 			  let object;
 			  let new_line_id;
 			  const d = item.domain[0], r = item.range[0];
-			  if(element_map[d] && element_map[r]){
+			  if(classElementIdsV14[d] && classElementIdsV14[r]){
 				if(item.Qualifiers.length > 0){
 					
 				  elemType = await ElementTypes.findOneAsync({name: "ObjectProperty", diagramTypeId: diagram_type._id});
 				  if (!elemType) {
-						console.error("No ObjectProperty type");
-						return;
+						throw new Error("No ObjectProperty type");
 				  }
 
 				  elemStyle = elemType["styles"][0];
 				  object = await Create_New_OWLGrEd_Element(list, elemType, diagram_type, new_diagram_id, elemStyle, false)
 				  
 				  new_line_id = await Elements.insertAsync(object);
-				  element_map[key] = new_line_id;
+				  objectPropertyElementIdsV14[key] = new_line_id;
+                  objectPropertyBoxIds[key] = new_line_id;
 				  
 				  // linePropertyClass
 				  let elemTypeLine = await ElementTypes.findOneAsync({name: "linePropertyClass", diagramTypeId: diagram_type._id});
 				  if (!elemTypeLine) {
-						console.error("No linePropertyClass type");
-						return;
+						throw new Error("No linePropertyClass type");
 				  }
 
 				  elemStyle = elemTypeLine["styles"][0];
 				  let line_layoutSettings = ( elemTypeLine.layoutSettings !== undefined) ?  elemTypeLine.layoutSettings : {};
 
-				  let objectLine = await Create_New_OWLGrEd_Element(list, elemTypeLine, diagram_type, new_diagram_id, elemStyle, true, element_map[d], new_line_id, line_layoutSettings);
+				  let objectLine = await Create_New_OWLGrEd_Element(list, elemTypeLine, diagram_type, new_diagram_id, elemStyle, true, classElementIdsV14[d], new_line_id, line_layoutSettings);
 
 				  let objectLine_id = await Elements.insertAsync(objectLine);
 				  element_map[objectLine_id] = objectLine_id;
 				  
-				  objectLine = await Create_New_OWLGrEd_Element(list, elemTypeLine, diagram_type, new_diagram_id, elemStyle, true, new_line_id, element_map[r], line_layoutSettings);
+				  objectLine = await Create_New_OWLGrEd_Element(list, elemTypeLine, diagram_type, new_diagram_id, elemStyle, true, new_line_id, classElementIdsV14[r], line_layoutSettings);
 
 				  objectLine_id = await Elements.insertAsync(objectLine);
 				  element_map[objectLine_id] = objectLine_id;
@@ -724,13 +757,6 @@ Meteor.methods({
 					for(let i = 0; i < item.equivalentProperties.length; i++){
 					   await addCompartmentSubCompartments2(listForCompartment, "EquivalentProperties", item.equivalentProperties[i])
 					}
-					// Label
-					if(item.label) {await addCompartmentSubCompartments2(listForCompartment, "Annotation",[
-					  {name:"AnnotationType",value:"Label"},
-					  {name:"Value",value:item.label},
-					  {name:"Language",value:""},
-					 ])
-					}
 					// Annotation
 					for(let i = 0; i < item.annotations.length; i++){
 						if(item.annotations[i][0]["value"] !== "ex:qualifier") await addCompartmentSubCompartments2(listForCompartment, "Annotation", item.annotations[i])
@@ -750,13 +776,33 @@ Meteor.methods({
 				} else {
 				
 					
-					if(item.inverseOf.length > 0){
-						elemStyle = assocStyles.find(s => s.name === 'Association_both_end');
+					// v0.14.1: a qualified property above changed elemType to the
+					// ObjectProperty BOX type. Restore the Association LINE type for
+					// *each* unqualified property, and reset any previous inverse style.
+					elemType = associationTypeV141;
+					elemStyle = assocStyles.find(s => s.name ===
+						(item.inverseOf.length > 0 ? 'Association_both_end' : 'Association_direct'));
+					if (!elemStyle) throw new Error('Missing Association style for '+key);
+					object = await Create_New_OWLGrEd_Element(list, elemType, diagram_type, new_diagram_id, elemStyle, true, classElementIdsV14[d], classElementIdsV14[r], line_layoutSettings);
+
+					// Preserve the OWLGrEd self-association notation: ONE Association
+					// joining the SAME Class, never an ObjectProperty box. For multiple
+					// such associations, do not hand the editor identical short
+					// placeholder segments. Seed separate, nonzero orthogonal routes.
+					// These are INITIAL waypoints; Ajoo may recalculate them in layout.
+					if (d === r) {
+						const physicalId = classElementIdsV14[d];
+						const number = selfAssociationRouteIndexV141[physicalId] || 0;
+						selfAssociationRouteIndexV141[physicalId] = number + 1;
+						const left = 11 + (number % 4) * 0.4;
+						const right = 14 - (number % 4) * 0.4;
+						const bottom = 15;
+						const depth = bottom + 40 + number * 18;
+						object.points = [left, bottom, left, depth, right, depth, right, bottom];
 					}
-					object = await Create_New_OWLGrEd_Element(list, elemType, diagram_type, new_diagram_id, elemStyle, true, element_map[d], element_map[r], line_layoutSettings);
 
 					new_line_id = await Elements.insertAsync(object);
-					element_map[key] = new_line_id;
+					objectPropertyElementIdsV14[key] = new_line_id;
 				
 				
 				
@@ -790,13 +836,6 @@ Meteor.methods({
 					// EquivalentProperty
 					for(let i = 0; i < item.equivalentProperties.length; i++){
 					   await addCompartmentSubCompartments2(listForCompartment, "EquivalentProperties", item.equivalentProperties[i])
-					}
-					// Label
-					if(item.label) {await addCompartmentSubCompartments2(listForCompartment, "Annotation",[
-					  {name:"AnnotationType",value:"Label"},
-					  {name:"Value",value:item.label},
-					  {name:"Language",value:""},
-					 ])
 					}
 					// Annotation
 					for(let i = 0; i < item.annotations.length; i++){
@@ -835,13 +874,6 @@ Meteor.methods({
 						for(let i = 0; i < equivalentProps.length; i++){
 						   await addCompartmentSubCompartments2(listForCompartment, "EquivalentPropertiesInv", equivalentProps[i])
 						}
-						// Label
-						if(item.labelInv) {await addCompartmentSubCompartments2(listForCompartment, "AnnotationInv",[
-						  {name:"AnnotationType",value:"Label"},
-						  {name:"Value",value:item.labelInv},
-						  {name:"Language",value:""},
-						 ])
-						}
 						// Annotation
 						const annot = item.annotationsInv || [];
 						for(let i = 0; i < annot.length; i++){
@@ -855,8 +887,8 @@ Meteor.methods({
 					}
 				  }
 				} else {
-					if(!element_map[d]) console.error("Object property DOMAIN not found", item)
-					if(!element_map[r]) console.error("Object property RANGE not found", item)
+					if(!classElementIdsV14[d]) console.error("Object property DOMAIN not found", item)
+					if(!classElementIdsV14[r]) console.error("Object property RANGE not found", item)
 				}
 			}
 		  }
@@ -865,8 +897,7 @@ Meteor.methods({
 		// Restriction
 		elemType = await ElementTypes.findOneAsync({name: "Restriction", diagramTypeId: diagram_type._id});
 		if (!elemType) {
-			console.error("No Restriction type");
-			return;
+			throw new Error("No Restriction type");
 		}
 
 		elemStyle = elemType["styles"][0];
@@ -882,9 +913,9 @@ Meteor.methods({
 			isAllValuesFrom = true;
 		  } else if(item.someValuesFrom !== null) objectR = item.someValuesFrom;
 		  else objectR = item.onClass;
-		  if(item.subject && objectR && element_map[item.subject] && element_map[objectR]){
+		  if(item.subject && objectR && classElementIdsV14[item.subject] && classElementIdsV14[objectR]){
 
-			let object = await Create_New_OWLGrEd_Element(list, elemType, diagram_type, new_diagram_id, elemStyle, true, element_map[item.subject], element_map[objectR], line_layoutSettings);
+			let object = await Create_New_OWLGrEd_Element(list, elemType, diagram_type, new_diagram_id, elemStyle, true, classElementIdsV14[item.subject], classElementIdsV14[objectR], line_layoutSettings);
 
 			let new_line_id = await Elements.insertAsync(object);
 			element_map[new_line_id] = new_line_id;
@@ -921,11 +952,21 @@ Meteor.methods({
 		  }
 		}
 
+        for (const [sub,sup] of ontology.graphicalSuperProperties ?? []) {
+            const start = objectPropertyBoxIds[sub], end = objectPropertyBoxIds[sup];
+            if (!start || !end) continue;
+            const type = await ElementTypes.findOneAsync({name:'GeneralizationProperty',diagramTypeId:diagram_type._id});
+            if (!type) throw new Error('No GeneralizationProperty type');
+            const line = await Create_New_OWLGrEd_Element(list,type,diagram_type,new_diagram_id,
+                type.styles[0],true,start,end,type.layoutSettings ?? {});
+            const id = await Elements.insertAsync(line);
+            await writeAxiomAnnotations(id,type,'SubObjectPropertyOf',[sub,sup]);
+        }
+
 		// ComplementOf
 		elemType = await ElementTypes.findOneAsync({name: "ComplementOf", diagramTypeId: diagram_type._id});
 		if (!elemType) {
-			console.error("No ComplementOf type");
-			return;
+			throw new Error("No ComplementOf type");
 		}
 
 		elemStyle = elemType["styles"][0];
@@ -934,9 +975,9 @@ Meteor.methods({
 		if(ontology.complementOf){
 			for (const key of Object.keys(ontology.complementOf)) {
 			  const item = ontology.complementOf[key];
-			  if(element_map[item.subject] && element_map[item.object]){
+			  if(classElementIdsV14[item.subject] && classElementIdsV14[item.object]){
 
-			    let object = await Create_New_OWLGrEd_Element(list, elemType, diagram_type, new_diagram_id, elemStyle, true, element_map[item.subject], element_map[item.object], line_layoutSettings);
+			    let object = await Create_New_OWLGrEd_Element(list, elemType, diagram_type, new_diagram_id, elemStyle, true, classElementIdsV14[item.subject], classElementIdsV14[item.object], line_layoutSettings);
 
 			    let new_line_id = await Elements.insertAsync(object);
 			    element_map[new_line_id] = new_line_id;
@@ -950,17 +991,17 @@ Meteor.methods({
 						element_type_id: elemType._id
 			    }
 			    await add_one_compartment(listForCompartment, "Label", "<<complementOf>>", "<<complementOf>>");
+                await writeAxiomAnnotations(new_line_id,elemType,"ComplementOf",[item.subject,item.object]);
 			  } else {
-				if(!element_map[item.subject]) console.error("No sybject class for ComplementOf", item);
-				if(!element_map[item.object]) console.error("No sybject object for ComplementOf", item);
+				if(!classElementIdsV14[item.subject]) console.error("No sybject class for ComplementOf", item);
+				if(!classElementIdsV14[item.object]) console.error("No sybject object for ComplementOf", item);
 			  }
 			}
 		}
 		//Individuals
 		elemType = await ElementTypes.findOneAsync({name: "Object", diagramTypeId: diagram_type._id});
 		if (!elemType) {
-			console.error("No Object type");
-			return;
+			throw new Error("No Object type");
 		}
 
 		for (const key of Object.keys(ontology.individuals)) {
@@ -974,7 +1015,7 @@ Meteor.methods({
 			let object = await Create_New_OWLGrEd_Element(list, elemType, diagram_type, new_diagram_id, elemStyle, false)
 
 			let new_box_id = await Elements.insertAsync(object);
-			element_map[key] = new_box_id;
+			individualElementIdsV14[key] = new_box_id;
 
 			let listForCompartment = {
 				diagram_id: new_diagram_id,
@@ -994,15 +1035,15 @@ Meteor.methods({
 			if(item.classID){
 			  let elemTypeAnC = await ElementTypes.findOneAsync({name: "InstanceOf", diagramTypeId: diagram_type._id});
 			  if (!elemTypeAnC) {
-				console.error("No Class type");
-				return;
+				throw new Error("No Class type");
 			  }
 			  let elemStyleAnC = elemTypeAnC["styles"][0];
 			  let line_layoutSettings = ( elemStyleAnC.layoutSettings !== undefined) ?  elemStyleAnC.layoutSettings : {};
 			  
 			  for(let t = 0; t < item.classID.length; t++){
-				  if(element_map[item.classID[t]]){
-					let objectC = await Create_New_OWLGrEd_Element(list, elemStyleAnC, diagram_type, new_diagram_id, elemStyleAnC, true, new_box_id, element_map[item.classID[t]], line_layoutSettings);
+                  if (classifierClasses.has(item.classID[t])) continue;
+				  if(classElementIdsV14[item.classID[t]]){
+					let objectC = await Create_New_OWLGrEd_Element(list, elemTypeAnC, diagram_type, new_diagram_id, elemStyleAnC, true, new_box_id, classElementIdsV14[item.classID[t]], line_layoutSettings);
 
 					let new_line_id_An = await Elements.insertAsync(objectC);
 					element_map[new_line_id_An] = new_line_id_An;
@@ -1017,6 +1058,7 @@ Meteor.methods({
 					}
 					  
 					await add_one_compartment(listForCompartmentL, "Label", "<<instanceOf>>", "<<instanceOf>>");
+                await writeAxiomAnnotations(new_line_id_An,elemTypeAnC,"ClassAssertion",[key,item.classID[t]]);
 				  } else {
 					  console.error("No Class for individual", item, t)
 				  }
@@ -1027,15 +1069,13 @@ Meteor.methods({
 			if((importSettings?.showIndividualAnnotationType_graph ?? true) === true){
 			  let elemTypeAn = await ElementTypes.findOneAsync({name: "Annotation", diagramTypeId: diagram_type._id});
 			  if (!elemTypeAn) {
-					console.error("No Class type");
-					return;
+					throw new Error("No Class type");
 			  }
 			  let elemStyleAn = elemTypeAn["styles"][0];
 			  
 			  let elemTypeAnC = await ElementTypes.findOneAsync({name: "Connector", diagramTypeId: diagram_type._id});
 				if (!elemTypeAnC) {
-					console.error("No Class type");
-					return;
+					throw new Error("No Class type");
 				}
 			  let elemStyleAnC = elemTypeAnC["styles"][0];
 			  let line_layoutSettings = ( elemStyleAnC.layoutSettings !== undefined) ?  elemStyleAnC.layoutSettings : {};
@@ -1058,11 +1098,11 @@ Meteor.methods({
 					}
 					
 					//Type
-					await add_one_compartment(listForCompartmentAn, "AnnotationType", "Label", "<<Label>>");
+					await add_one_compartment(listForCompartmentAn, "AnnotationType", "label", "<<label>>");
 					//Value
 					await add_one_compartment(listForCompartmentAn, "Value", item.label, 'Value: "'+item.label + '"');
 					
-				    let objectC = await Create_New_OWLGrEd_Element(list, elemStyleAnC, diagram_type, new_diagram_id, elemStyleAnC, true, new_box_id_An, new_box_id, line_layoutSettings);
+				    let objectC = await Create_New_OWLGrEd_Element(list, elemTypeAnC, diagram_type, new_diagram_id, elemStyleAnC, true, new_box_id_An, new_box_id, line_layoutSettings);
 
 				    let new_line_id_An = await Elements.insertAsync(objectC);
 				    element_map[new_line_id_An] = new_line_id_An;
@@ -1095,7 +1135,7 @@ Meteor.methods({
 					if(itemAn[2].value !== "")await add_one_compartment(listForCompartmentAn, "Language", itemAn[2].value, 'Language: '+itemAn[2].value);
 					
 					
-				    let objectC = await Create_New_OWLGrEd_Element(list, elemStyleAnC, diagram_type, new_diagram_id, elemStyleAnC, true, new_box_id_An, new_box_id, line_layoutSettings);
+				    let objectC = await Create_New_OWLGrEd_Element(list, elemTypeAnC, diagram_type, new_diagram_id, elemStyleAnC, true, new_box_id_An, new_box_id, line_layoutSettings);
 
 				    let new_line_id_An = await Elements.insertAsync(objectC);
 				    element_map[new_line_id_An] = new_line_id_An;
@@ -1105,7 +1145,7 @@ Meteor.methods({
 			
 				// Label
 				if(item.label) {await addCompartmentSubCompartments2(listForCompartment, "Annotation",[
-						  {name:"AnnotationType",value:"Label"},
+						  {name:"AnnotationType",value:"label"},
 						  {name:"Value",value:item.label},
 						  {name:"Language",value:""},
 						 ])
@@ -1151,17 +1191,103 @@ Meteor.methods({
 		}
 		
 		
+		// v0.13: render owl:sameAs / owl:differentFrom graphical identities.
+		// Previously the server ignored ontology.sameAsIndivids and
+		// ontology.allDifferent, leaving only textual compartments/provenance.
+		// All endpoint IDs below are scoped to the just-created diagram.
+		const identityObjectsV13 = ontology.individuals || {};
+		if ((importSettings?.showIndividuals ?? true) === true &&
+		    (importSettings?.showIndividualsType_object ?? true) === true) {
+			const drawIdentityV13 = async (groups, kind, enabled, graphEnabled, groupAsBoxes) => {
+				if (!enabled || !graphEnabled) return;
+                const axiomType = kind === 'same' ? 'SameIndividual' : 'DifferentIndividuals';
+                groups = preserveAnnotatedPairs(axiomType,groups);
+				if (!Array.isArray(groups)) throw new Error('Invalid '+kind+' identity groups');
+				const seenEdges = new Set();
+				const displayedGroups = new Set();
+				// A group box with three or more members represents all pairwise
+				// relations, so redundant two-member links are omitted.
+				const boxed = groups.filter(g => Array.isArray(g) && new Set(g).size > 2 && groupAsBoxes);
+				const coveredByBox = (a,b) => boxed.some(g => g.includes(a) && g.includes(b));
+				const linkTypeName = kind === 'same' ? 'SameAsIndivid' : 'DifferentIndivid';
+				const groupTypeName = kind === 'same' ? 'SameAsIndivids' : 'DifferentIndivids';
+				for (const rawGroup of groups) {
+					if (!Array.isArray(rawGroup)) throw new Error('Invalid '+kind+' group');
+					const members = [...new Set(rawGroup)];
+					if (members.length < 2) continue;
+					// Missing individuals are not silently omitted in graphical mode.
+					for (const iri of members) if (!identityObjectsV13[iri] || !individualElementIdsV14[iri])
+						throw new Error('Missing graphical identity individual '+iri+' in '+kind);
+					if (groupAsBoxes && members.length > 2) {
+						const k = JSON.stringify([...members].sort());
+						if (displayedGroups.has(k)) continue;
+						displayedGroups.add(k);
+						const groupType = await ElementTypes.findOneAsync({name:groupTypeName, diagramTypeId:diagram_type._id});
+						if (!groupType) throw new Error('No '+groupTypeName+' type');
+						const groupStyle = groupType.styles[0];
+						const groupBox = await Create_New_OWLGrEd_Element(list, groupType, diagram_type,
+							new_diagram_id, groupStyle, false);
+						const groupId = await Elements.insertAsync(groupBox);
+						const groupCompartments = {diagram_id:new_diagram_id, diagram_type_id:diagram_type._id,
+							projectId:list.projectId, versionId:list.versionId,
+							element_id:groupId, element_type_id:groupType._id};
+						const groupLabel = kind === 'same' ? '<<sameAs>>' : '<<different>>';
+						await add_one_compartment(groupCompartments,'Label',groupLabel,groupLabel);
+                await writeAxiomAnnotations(groupId,groupType,axiomType,members);
+						const memberType = await ElementTypes.findOneAsync({name:'Line',diagramTypeId:diagram_type._id});
+						if (!memberType) throw new Error('No Line type for identity group');
+						const memberStyle = memberType.styles[0];
+						const memberLayout = memberType.layoutSettings || {};
+						for (const iri of members) {
+							const memberLine = await Create_New_OWLGrEd_Element(list,memberType,diagram_type,
+								new_diagram_id,memberStyle,true,groupId,individualElementIdsV14[iri],memberLayout);
+							await Elements.insertAsync(memberLine);
+						}
+					} else {
+						const linkType = await ElementTypes.findOneAsync({name:linkTypeName,diagramTypeId:diagram_type._id});
+						if (!linkType) throw new Error('No '+linkTypeName+' type');
+						const linkStyle = linkType.styles[0];
+						const linkLayout = linkType.layoutSettings || {};
+						// In line mode expand explicit owl:AllDifferent n-ary groups
+						// to every pair; do not infer transitivity for differentFrom.
+						for (let i=0;i<members.length;i++) for (let j=i+1;j<members.length;j++) {
+							const [a,b] = [members[i],members[j]].sort();
+							const k=a+'||'+b;
+							if (seenEdges.has(k) || (groupAsBoxes && coveredByBox(a,b) && !rowsFor(axiomType,[a,b]).length)) continue;
+							seenEdges.add(k);
+							const edge = await Create_New_OWLGrEd_Element(list,linkType,diagram_type,
+								new_diagram_id,linkStyle,true,individualElementIdsV14[a],individualElementIdsV14[b],linkLayout);
+							const edgeId=await Elements.insertAsync(edge);
+							const edgeCompartments={diagram_id:new_diagram_id,diagram_type_id:diagram_type._id,
+								projectId:list.projectId,versionId:list.versionId,
+								element_id:edgeId,element_type_id:linkType._id};
+							const label=kind==='same' ? '<<sameAs>>' : '<<different>>';
+							await add_one_compartment(edgeCompartments,'Label',label,label);
+                await writeAxiomAnnotations(edgeId,linkType,axiomType,[a,b]);
+						}
+					}
+				}
+			};
+			await drawIdentityV13(ontology.sameAsIndivids || [],'same',
+				(importSettings?.showSameIndividuals ?? true) === true,
+				(importSettings?.showSameIndividualsType_graph ?? true) === true,
+				(importSettings?.showSameIndividualsGraphicsGroupAsBoxes ?? true) === true);
+			await drawIdentityV13(ontology.allDifferent || [],'different',
+				(importSettings?.showDifferentIndividuals ?? true) === true,
+				(importSettings?.showDifferentIndividualsType_graph ?? true) === true,
+				(importSettings?.showDifferentIndividualsGraphicsGroupAsBoxes ?? true) === true);
+		}
+
 		// ontology.classes
 		//Individual List
 		elemType = await ElementTypes.findOneAsync({name: "ObjectList", diagramTypeId: diagram_type._id});
 		if (!elemType) {
-			console.error("No ObjectList type");
-			return;
+			throw new Error("No ObjectList type");
 		}
 		
 		let individualCount = importSettings?.individualCountInList || 100000;
 
-		for (const key of Object.keys(ontology.individualList)) {
+		for (const key of Object.keys(ontology.individualList ?? {})) {
 			
 			//console.log("IIIIIIIII", key, ontology.classes[key], ontology.individualList[key])
 			let individClass = ontology.classes[key];
@@ -1228,8 +1354,7 @@ Meteor.methods({
 		// objectPropertyAssertions
 		elemType = await ElementTypes.findOneAsync({name: "LinkObject", diagramTypeId: diagram_type._id});
 		if (!elemType) {
-			console.error("No LinkObject type");
-			return;
+			throw new Error("No LinkObject type");
 		}
 
 		assocStyles = elemType.styles;
@@ -1240,8 +1365,8 @@ Meteor.methods({
 			for (const key of Object.keys(ontology.objectPropertyAssertions)) {
 			  const item = ontology.objectPropertyAssertions[key];
 			  if(item.createLink !== false){
-				  if(element_map[item.source] && element_map[item.target]){
-					let object = await Create_New_OWLGrEd_Element(list, elemType, diagram_type, new_diagram_id, elemStyle, true, element_map[item.source], element_map[item.target], line_layoutSettings);
+				  if(individualElementIdsV14[item.source] && individualElementIdsV14[item.target]){
+					let object = await Create_New_OWLGrEd_Element(list, elemType, diagram_type, new_diagram_id, elemStyle, true, individualElementIdsV14[item.source], individualElementIdsV14[item.target], line_layoutSettings);
 
 					let new_line_id = await Elements.insertAsync(object);
 					element_map[new_line_id] = new_line_id;
@@ -1260,6 +1385,8 @@ Meteor.methods({
 						propertyInput = "\u27C2"+propertyInput;
 					}
 					await add_one_compartment(listForCompartment, "Property", item.prefixed, propertyInput);
+                await writeAxiomAnnotations(new_line_id,elemType,item.negative ? "NegativeObjectPropertyAssertion" :
+                      "ObjectPropertyAssertion",[item.source,item.target],item.iri);
 				  } else {
 					console.error("No Individual box for object Property Assertion", item); 
 				  }
@@ -1267,20 +1394,64 @@ Meteor.methods({
 			}
 		}
 
+		// Qualified assertions use their configured box and connector types.
+		if (ontology.qualifierAssertionBoxes?.length) {
+			const [objectAssertion, dataAssertion, connector] = await Promise.all(
+				["ObjectPropertyAssertion", "DataPropertyAssertion", "linePropertyObject"].map(name =>
+					ElementTypes.findOneAsync({name, diagramTypeId: diagram_type._id}))
+			);
+			if (!objectAssertion || !dataAssertion || !connector) {
+				throw new Error("The diagram configuration is missing property assertion boxes or connectors.");
+			}
+			for (const item of ontology.qualifierAssertionBoxes) {
+				const sourceId = individualElementIdsV14[item.source];
+				const targetId = individualElementIdsV14[item.target];
+				if (!sourceId || (!item.isData && !targetId)) continue;
+
+				const boxType = item.isData ? dataAssertion : objectAssertion;
+				const box = await Create_New_OWLGrEd_Element(list, boxType, diagram_type,
+					new_diagram_id, boxType.styles[0], false);
+				const boxId = await Elements.insertAsync(box);
+				element_map[boxId] = boxId;
+
+				const fields = {
+					diagram_id: new_diagram_id, diagram_type_id: diagram_type._id,
+					projectId: list.projectId, versionId: list.versionId,
+					element_id: boxId, element_type_id: boxType._id
+				};
+				await add_one_compartment(fields, "Property", item.property, item.property);
+				if (item.negative) await add_one_compartment(fields, "isNegative", "true");
+				if (item.isData) {
+					await add_one_compartment(fields, "Value", item.value, item.value);
+					if (item.type) await add_one_compartment(fields, "Type", item.type, item.type);
+				}
+				for (const qualifier of item.qualifiers) {
+					await addCompartmentSubCompartments2(fields, "Qualifiers", qualifier);
+				}
+
+				const endpoints = [[sourceId, boxId]];
+				if (!item.isData) endpoints.push([boxId, targetId]);
+				for (const [start, end] of endpoints) {
+					const line = await Create_New_OWLGrEd_Element(list, connector, diagram_type,
+						new_diagram_id, connector.styles[0], true, start, end, connector.layoutSettings || {});
+					const lineId = await Elements.insertAsync(line);
+					element_map[lineId] = lineId;
+				}
+			}
+		}
+
+
 		//AnnotationProperty
 		elemType = await ElementTypes.findOneAsync({name: "AnnotationProperty", diagramTypeId: diagram_type._id});
 		if (!elemType) {
-			console.error("No AnnotationProperty type");
-			return;
+			throw new Error("No AnnotationProperty type");
 		}
 
 		for (const key of Object.keys(ontology.annotationProperties)) {
 		  if (!(key in ontology.dataProperties))  {
 			const item = ontology.annotationProperties[key];
-			if (element_map[key]) {
-				console.error("Key already exists", key, element_map);
-				continue;
-			}
+			// Separate AnnotationProperty record: never deduplicate against an
+			// Association, Class or individual with an equal RDF IRI.
 
             let elemStyle = elemType["styles"][0];
 			let object = await Create_New_OWLGrEd_Element(list, elemType, diagram_type, new_diagram_id, elemStyle, false)
@@ -1299,21 +1470,20 @@ Meteor.methods({
 
 			//Name
 			if(item.prefixed)await add_one_compartment(listForCompartment, "Name", item.prefixed, item.prefixed)
-			//Domain
-			if(item.domain.length === 1){
-				let domain = ontology.classes[item.domain[0]]?.prefixed || iriToPrefixed(item.domain[0], ontologyPrefixes);
-				await add_one_compartment(listForCompartment, "Domain", domain, "Domain: " + domain);
-			}
-			// Range
-			if(item.range.length === 1){
-				if(typeof ontology.classes[item.range[0]] !== "undefined") {
-					await add_one_compartment(listForCompartment, "Range", ontology.classes[item.range[0]].prefixed, "Range: " + ontology.classes[item.range[0]].prefixed);
-				}
-				else {
-					let rangeType = getDatatypeLocalName(item.range[0]) || iriToPrefixed(item.range[0], ontologyPrefixes) ;
-					await add_one_compartment(listForCompartment, "Range", rangeType, "Range: " + rangeType);
-				}
-			}
+            for (const [field, values] of [['Domain', item.domain], ['Range', item.range]]) {
+                const type = await CompartmentTypes.findOneAsync({name: field, elementTypeId: elemType._id});
+                if (!type) continue;
+                const names = [...new Set(values ?? [])]
+                    .map(iri => annotationPropertyEndpointName(iri, field, ontologyPrefixes))
+                    .filter(Boolean);
+                if (type.inputType?.templateName === 'multiField') {
+                    for (const name of names) {
+                        await addCompartmentSubCompartments2(listForCompartment, field, [{name: field, value: name}]);
+                    }
+                } else if (names.length === 1) {
+                    await add_one_compartment(listForCompartment, field, names[0], field + ': ' + names[0]);
+                }
+            }
 			// SuperProperties
 			for (const sp of item.superProperties || []) {
 			  await addCompartmentSubCompartments2(listForCompartment, "SuperProperties", [
@@ -1327,27 +1497,22 @@ Meteor.methods({
 		   }
 
 			// Annotations
-			if(item.label){
-				await addCompartmentSubCompartments2(listForCompartment, "Annotation",[
-						  {name:"AnnotationType",value:"Label"},
-						  {name:"Value",value:item.label},
-						  {name:"Language",value:""},
-				])
-			}
-
-			for(let an = 0; an < item.annotations.length; an++){
-				  let annotation = item.annotations[an];
-				  let annotationType = getBuiltInAnnotationShortName(annotation.p, ontology.annotationProperties);
-				  let value = annotation.v;
-				  let language = annotation.lang || "";
-				  if(value !== null && annotationType !== null){
-					await addCompartmentSubCompartments2(listForCompartment, "Annotation",[
-						  {name:"AnnotationType",value:annotationType},
-						  {name:"Value",value:value},
-						  {name:"Language",value:language},
-						])
-				  }
-			}
+            const labels = item.labels?.length ? item.labels : item.label ?
+                [{p: 'http://www.w3.org/2000/01/rdf-schema#label', v: item.label}] : [];
+            for (const annotation of [...labels, ...item.annotations]) {
+                const annotationType = getBuiltInAnnotationShortName(annotation.p, ontology.annotationProperties);
+                const language = annotation.lang || "";
+                let value = annotation.iri ? `<${annotation.iri}>` : annotation.v;
+                // Escape literal text that would otherwise be read as an IRI.
+                if (!annotation.iri && !language && /^\\*<[^<>\s]+>$/.test(value)) value = '\\' + value;
+                if (value != null && value !== "" && annotationType != null) {
+                    await addCompartmentSubCompartments2(listForCompartment, "Annotation", [
+                        {name:"AnnotationType",value:annotationType},
+                        {name:"Value",value},
+                        {name:"Language",value:language},
+                    ]);
+                }
+            }
 		  }
 		}
 
@@ -1355,49 +1520,15 @@ Meteor.methods({
 		//DataType
 		elemType = await ElementTypes.findOneAsync({name: "DataType", diagramTypeId: diagram_type._id});
 		if (!elemType) {
-			console.error("No DataType type");
-			return;
+			throw new Error("No DataType type");
 		}
 
 		for (const key of Object.keys(ontology.dataTypes)) {
+			if (isBuiltInDatatype(key) || classifierDatatypes.has(key)) continue;
 			const item = ontology.dataTypes[key];
 			
-			if (element_map[key]) {
-				console.error("Key already exists", key, element_map);
-				continue;
-			}
-			let classifValues = parseQuotedListExpression(item.definitionExpression);
-			if(importSettings?.showAsClassifiers === true && importSettings?.showAsClassifiersDataTypes === true && item.definitionExpression !== null && classifValues.length> 0) {
-				elemType = await ElementTypes.findOneAsync({name: "Classifier", diagramTypeId: diagram_type._id});
-				if (!elemType) {
-					console.error("No Classifier type");
-					return;
-				}
-				let elemStyle = elemType["styles"][0];
-				let object = await Create_New_OWLGrEd_Element(list, elemType, diagram_type, new_diagram_id, elemStyle, false)
-				let new_box_id = await Elements.insertAsync(object);
-				element_map[new_box_id] = new_box_id;
-
-				let listForCompartment = {
-					diagram_id: new_diagram_id,
-					diagram_type_id: diagram_type._id,
-					projectId: list.projectId,
-					versionId: list.versionId,
-					element_id: new_box_id,
-					element_type_id: elemType._id
-				}
-				await add_one_compartment(listForCompartment, "Label", "<<Datatype classifier>>", "<<Datatype classifier>>")
-				//Name
-				if(item.prefixed) await add_one_compartment(listForCompartment, "Name", item.prefixed, item.prefixed)
-				await setHorizontalLine(listForCompartment, "HorizontalLine1")
-				await add_one_compartment(listForCompartment, "ExportMode", "Datatype enumeration (DataOneOf)", "Datatype enumeration (DataOneOf)")
-				for(let v = 0; v < classifValues.length; v++){
-					await addCompartmentSubCompartments2(listForCompartment, "Values",[
-						{name:"Name",value:classifValues[v]},
-					])
-				}
-				// await setHorizontalLine(listForCompartment, "HorizontalLine2")
-			} else{
+			// A named datatype is a distinct entity kind, not an element_map
+			// collision with another graphical type.
 				elemType = await ElementTypes.findOneAsync({name: "DataType", diagramTypeId: diagram_type._id});
 				let elemStyle = elemType["styles"][0];
 				let object = await Create_New_OWLGrEd_Element(list, elemType, diagram_type, new_diagram_id, elemStyle, false)
@@ -1418,8 +1549,10 @@ Meteor.methods({
 				if(item.prefixed) await add_one_compartment(listForCompartment, "Name", item.prefixed, item.prefixed)
 				
 				// DataTypeDefinition
-				if(item.base !== null) await add_one_compartment(listForCompartment, "DataTypeDefinition", getDatatypeLocalName(item.base), getDatatypeLocalName(item.base))
-				if(item.definitionExpression !== null) await add_one_compartment(listForCompartment, "DataTypeDefinition", item.definitionExpression, item.definitionExpression)
+				const definition = item.definitionExpression ||
+				  (item.base && (getDatatypeLocalName(item.base) || `<${item.base}>`));
+				if (!item.definitionRangeIssue && definition)
+				  await add_one_compartment(listForCompartment, "DataTypeDefinition", definition, definition);
 
 				// Annotation
 				for(let an = 0; an < item.annotations.length; an++){
@@ -1435,12 +1568,10 @@ Meteor.methods({
 							])
 					  }
 				}
-			}
 		}
 
 		//DisjointClasses
-		for (const key of Object.keys(ontology.allDisjointClasses)) {
-			const item = ontology.allDisjointClasses[key];
+		for (const item of preserveAnnotatedPairs("DisjointClasses",ontology.allDisjointClasses)) {
 			// if (element_map[key]) {
 				// console.error("Key already exists", key, element_map);
 				// return;
@@ -1449,8 +1580,7 @@ Meteor.methods({
 			if(item.length > 2){
 				elemType = await ElementTypes.findOneAsync({name: "DisjointClasses", diagramTypeId: diagram_type._id});
 				if (!elemType) {
-					console.error("No DisjointClasses type");
-					return;
+					throw new Error("No DisjointClasses type");
 				}
 				let elemStyle = elemType["styles"][0];
 				let object = await Create_New_OWLGrEd_Element(list, elemType, diagram_type, new_diagram_id, elemStyle, false)
@@ -1466,20 +1596,20 @@ Meteor.methods({
 					element_id: new_box_id,
 					element_type_id: elemType._id
 				}
-				await add_one_compartment(listForCompartment, "Label", "<<disjoint>>", "<<disjoit>>")
+				await add_one_compartment(listForCompartment, "Label", "<<disjoint>>", "<<disjoint>>");
+                await writeAxiomAnnotations(new_box_id,elemType,"DisjointClasses",item);
 
 				let elemTypeLine = await ElementTypes.findOneAsync({name: "Line", diagramTypeId: diagram_type._id});
 				if (!elemTypeLine) {
-					console.error("No Line type");
-					return;
+					throw new Error("No Line type");
 				}
 
 				elemStyle = elemTypeLine["styles"][0];
 				line_layoutSettings = ( elemTypeLine.layoutSettings !== undefined) ?  elemTypeLine.layoutSettings : {};
 
 				for (let c = 0; c < item.length; c++) {
-				  if(element_map[item[c]]){
-					let object = await Create_New_OWLGrEd_Element(list, elemTypeLine, diagram_type, new_diagram_id, elemStyle, true, element_map[new_box_id], element_map[item[c]], line_layoutSettings);
+				  if(classElementIdsV14[item[c]]){
+					let object = await Create_New_OWLGrEd_Element(list, elemTypeLine, diagram_type, new_diagram_id, elemStyle, true, element_map[new_box_id], classElementIdsV14[item[c]], line_layoutSettings);
 
 					let new_line_id = await Elements.insertAsync(object);
 					element_map[new_line_id] = new_line_id;
@@ -1487,17 +1617,16 @@ Meteor.methods({
 					console.error("No Disjoint Class", item[c]);
 				  }
 				}
-		  } else if(item.length === 2 && element_map[item[0]] && element_map[item[1]]){
+		  } else if(item.length === 2 && classElementIdsV14[item[0]] && classElementIdsV14[item[1]]){
 			  // Disjoint
 				elemType = await ElementTypes.findOneAsync({name: "Disjoint", diagramTypeId: diagram_type._id});
 				if (!elemType) {
-					console.error("No Disjoint type");
-					return;
+					throw new Error("No Disjoint type");
 				}
 			  elemStyle = elemType["styles"][0];
 			  line_layoutSettings = ( elemType.layoutSettings !== undefined) ?  elemType.layoutSettings : {};
 
-			  let object = await Create_New_OWLGrEd_Element(list, elemType, diagram_type, new_diagram_id, elemStyle, true, element_map[item[0]], element_map[item[1]], line_layoutSettings);
+			  let object = await Create_New_OWLGrEd_Element(list, elemType, diagram_type, new_diagram_id, elemStyle, true, classElementIdsV14[item[0]], classElementIdsV14[item[1]], line_layoutSettings);
 
 			  let new_line_id = await Elements.insertAsync(object);
 			  element_map[new_line_id] = new_line_id;
@@ -1511,25 +1640,23 @@ Meteor.methods({
 						element_type_id: elemType._id
 			  }
 			  await add_one_compartment(listForCompartment, "Label", "<<disjoint>>", "<<disjoint>>");
+                await writeAxiomAnnotations(new_line_id,elemType,"DisjointClasses",item);
 		  } else {
-			  if(!element_map[item[0]])console.error("No Disjoint Class", item[0]);
-			  if(!element_map[item[1]])console.error("No Disjoint Class", item[1]);
+			  if(!classElementIdsV14[item[0]])console.error("No Disjoint Class", item[0]);
+			  if(!classElementIdsV14[item[1]])console.error("No Disjoint Class", item[1]);
 		  }
 		}
 
 		//EquivalentClasses
-		for (const key of Object.keys(ontology.equivalentClasses)) {
-			const item = ontology.equivalentClasses[key];
-			if (element_map[key]) {
-				console.error("Key already exists", key, element_map);
-				continue;
-			}
+		for (const item of preserveAnnotatedPairs("EquivalentClasses",ontology.equivalentClasses)) {
+			// Keys here are source-list indices, not global element IDs.
+			// Do not drop an equivalence group because a different kind
+			// happened to use the same lexical key.
 
 			if(item.length > 2){
 				elemType = await ElementTypes.findOneAsync({name: "EquivalentClasses", diagramTypeId: diagram_type._id});
 				if (!elemType) {
-					console.error("No EquivalentClasses type");
-					return;
+					throw new Error("No EquivalentClasses type");
 				}
 				let elemStyle = elemType["styles"][0];
 				let object = await Create_New_OWLGrEd_Element(list, elemType, diagram_type, new_diagram_id, elemStyle, false)
@@ -1545,37 +1672,36 @@ Meteor.methods({
 					element_id: new_box_id,
 					element_type_id: elemType._id
 				}
-				await add_one_compartment(listForCompartment, "Label", "<<equivalent>>", "<<equivalent>>")
+				await add_one_compartment(listForCompartment, "Label", "<<equivalent>>", "<<equivalent>>");
+                await writeAxiomAnnotations(new_box_id,elemType,"EquivalentClasses",item);
 
 				let elemTypeLine = await ElementTypes.findOneAsync({name: "Line", diagramTypeId: diagram_type._id});
 				if (!elemTypeLine) {
-					console.error("No Line type");
-					return;
+					throw new Error("No Line type");
 				}
 
 				elemStyle = elemTypeLine["styles"][0];
 				line_layoutSettings = ( elemTypeLine.layoutSettings !== undefined) ?  elemTypeLine.layoutSettings : {};
 
 				for (let c = 0; c < item.length; c++) {
-				  if(element_map[item[c]]){
-					let object = await Create_New_OWLGrEd_Element(list, elemTypeLine, diagram_type, new_diagram_id, elemStyle, true, element_map[new_box_id], element_map[item[c]], line_layoutSettings);
+				  if(classElementIdsV14[item[c]]){
+					let object = await Create_New_OWLGrEd_Element(list, elemTypeLine, diagram_type, new_diagram_id, elemStyle, true, element_map[new_box_id], classElementIdsV14[item[c]], line_layoutSettings);
 
 					let new_line_id = await Elements.insertAsync(object);
 					element_map[new_line_id] = new_line_id;
 				  } else {console.error("No Equivalent Class", item[c]);}
 				}
-		  } else if(item.length === 2 && element_map[item[0]] && element_map[item[1]]){
+		  } else if(item.length === 2 && classElementIdsV14[item[0]] && classElementIdsV14[item[1]]){
 			  // Disjoint
 				elemType = await ElementTypes.findOneAsync({name: "EquivalentClass", diagramTypeId: diagram_type._id});
 				if (!elemType) {
-					console.error("No EquivalentClass type");
-					return;
+					throw new Error("No EquivalentClass type");
 				}
 
 			  elemStyle = elemType["styles"][0];
 			  line_layoutSettings = ( elemType.layoutSettings !== undefined) ?  elemType.layoutSettings : {};
 
-			  let object = await Create_New_OWLGrEd_Element(list, elemType, diagram_type, new_diagram_id, elemStyle, true, element_map[item[0]], element_map[item[1]], line_layoutSettings);
+			  let object = await Create_New_OWLGrEd_Element(list, elemType, diagram_type, new_diagram_id, elemStyle, true, classElementIdsV14[item[0]], classElementIdsV14[item[1]], line_layoutSettings);
 
 			  let new_line_id = await Elements.insertAsync(object);
 			  element_map[new_line_id] = new_line_id;
@@ -1589,54 +1715,38 @@ Meteor.methods({
 						element_type_id: elemType._id
 			  }
 			  await add_one_compartment(listForCompartment, "Label", "<<equivalent>>", "<<equivalent>>");
+                await writeAxiomAnnotations(new_line_id,elemType,"EquivalentClasses",item);
 		  }else {
-			  if(!element_map[item[0]])console.error("No Equivalent Class", item[0]);
-			  if(!element_map[item[1]])console.error("No Equivalent Class", item[1]);
+			  if(!classElementIdsV14[item[0]])console.error("No Equivalent Class", item[0]);
+			  if(!classElementIdsV14[item[1]])console.error("No Equivalent Class", item[1]);
 		  }
 		}
+            await Diagrams.insertAsync({...diagram_object, _id: new_diagram_id});
+        } catch (importError) {
+            // Remove all writes belonging to this import, including element logs.
+            const scope = {diagramId: new_diagram_id, projectId: list.projectId, versionId: list.versionId};
+            const cleanupErrors = [];
+            for (const [collection, query] of [
+                [Compartments, scope],
+                [Elements, scope],
+                [DiagramLogs, scope],
+                [Diagrams, {_id: new_diagram_id, projectId: list.projectId, versionId: list.versionId}]
+            ]) {
+                try { await collection.removeAsync(query); }
+                catch (error) { cleanupErrors.push(error); }
+            }
+            if (cleanupErrors.length) {
+                throw new AggregateError([importError, ...cleanupErrors],
+                    'OWLGrEd import failed and cleanup was incomplete; inspect orphan records');
+            }
+            throw importError;
+        }
+        return new_diagram_id;
+
 	},
 
 
 });
-
-async function add_class_compartments(list, item) {
-	let compartments = item.compartments;
-    // Class Name
-    await add_one_compartment(list, "Name", compartments.Name, compartments.Name)
-
-    const outCount = 7;
-    const inCount = 5;
-    const classCount = 7;
-    let cut_info = {cut:false, class_cnt:item.Cnt, max:7};
-    if ( item.Cnt < 3 ) { // TODO Tāda ne pārāk smuka cīņa ar mazajām daudzpropertiju klasēm
-        cut_info.class_cnt = 3;
-    }
-
-    // Attributes
-    if ( compartments.AttributesT.out.length > 0 ) {
-        cut_info.cut = compartments.AttributesT.out.length > outCount;
-        cut_info.max = outCount;
-        await add_one_compartment_from_list(list, "PropOut", compartments.AttributesT.out, '', cut_info)
-    }
-    if ( compartments.AttributesT.in.length > 0 ) {
-        cut_info.cut = compartments.AttributesT.in.length > inCount;
-        cut_info.max = inCount;
-        await add_one_compartment_from_list(list, "PropIn", compartments.AttributesT.in, `${list.uStrings.u_in_prop} `, cut_info)
-    }
-    if ( compartments.AttributesT.c.length > 0 ) {
-        cut_info.cut = compartments.AttributesT.c.length > inCount;
-        cut_info.max = inCount;
-        await add_one_compartment_from_list(list, "PropC", compartments.AttributesT.c, `${list.uStrings.u_c_prop} `, cut_info)
-    }
-
-    //SubClasses
-    if ( compartments.ClassList.length > 0 ) {
-        cut_info.cut = compartments.ClassList.length > classCount;
-        cut_info.max = classCount;
-        await add_one_compartment_from_list(list, "ClassList", compartments.ClassList, '', cut_info, true, item.IsGroup );
-    }
-
-}
 
 async function add_one_compartment_from_list(list, compartmentName, value_list, pref, cut_info, sort = true, isGroup = false) {
     const input = ( sort ) ? replace_newline(value_list.map(a => a.name).sort().join('\n')) : replace_newline(value_list.map(a => a.name).join('\n'));
@@ -1696,8 +1806,7 @@ async function add_one_compartment(list, compartmentName, input, value) {
 	// console.log("add_one_compartment", list, compartmentName, input, value)
 	let compartment_type = await CompartmentTypes.findOneAsync({elementTypeId: list.element_type_id, name:compartmentName});
 	if (!compartment_type) {
-		console.error("No compartment type", compartmentName);
-		return;
+		throw new Error('OWLGrEd missing compartment type: ' + compartmentName);
 	}
 
 	let style_obj = compartment_type["styles"][0];
@@ -1751,7 +1860,10 @@ async function addCompartmentSubCompartments2(list, compartment_name, subcompart
                 },
               };
       c_to_create["compartment"]["subCompartments"][compartment_name] = {};
-      c_to_create["compartment"]["subCompartments"][compartment_name][compartment_name] = {};
+      const root = c_to_create.compartment.subCompartments[compartment_name];
+      const subtypes = ct.subCompartmentTypes;
+      const nested = subtypes.find(child=>child.name === compartment_name && child.subCompartmentTypes?.length);
+      const fields = nested ? (root[compartment_name] = {}) : root;
 
       if (ct.inputType.type === "custom") {
       // if (ct.inputType.type === "custom" && ct.inputType.templateName === "multiField") {
@@ -1764,11 +1876,11 @@ async function addCompartmentSubCompartments2(list, compartment_name, subcompart
            }
 		  }
 
-      var sorted_sub_compart_types = _.sortBy(ct["subCompartmentTypes"][0]["subCompartmentTypes"], function(sct) {return sct.index} );
+      var sorted_sub_compart_types = _.sortBy(nested?.subCompartmentTypes ?? subtypes, function(sct) {return sct.index} );
       var value_array = [];
 
       _.each(sorted_sub_compart_types, function(sub_c) {
-         c_to_create["compartment"]["subCompartments"][compartment_name][compartment_name][sub_c.name] = {};
+         fields[sub_c.name] = {};
         var sc_value = "";
         // var sc = _.find(subcompartment_value_list, function(s) {return s.name === sub_c.name});
         const sc = _.find(subcompartment_value_list, s => s.name === sub_c.name);
@@ -1778,7 +1890,7 @@ async function addCompartmentSubCompartments2(list, compartment_name, subcompart
 		  if (sc.subCompartments && Array.isArray(sc.subCompartments)) {
 			// Nested subCompartments case (like "Keys")
 			const nested_sorted = _.sortBy(sub_c.subCompartmentTypes, sct => sct.index);
-			c_to_create.compartment.subCompartments[compartment_name][compartment_name][sub_c.name] = {};
+			fields[sub_c.name] = {};
 
 			const value_parts = [];
 
@@ -1795,7 +1907,7 @@ async function addCompartmentSubCompartments2(list, compartment_name, subcompart
 
 				const built = buildCompartmentValue(nested_sub, transformer(nested_value.value), mapped_value);
 
-				c_to_create.compartment.subCompartments[compartment_name][compartment_name][sub_c.name][nested_sub.name] = {
+				fields[sub_c.name][nested_sub.name] = {
 				  input: transformer(nested_value.value),
 				  value: built
 				};
@@ -1810,13 +1922,17 @@ async function addCompartmentSubCompartments2(list, compartment_name, subcompart
 			if (value_parts.length) {
 			  value_parts.pop();
 			  const joined = value_parts.join("");
-			  c_to_create.compartment.subCompartments[compartment_name][compartment_name][sub_c.name]["value"] = joined;
-			  c_to_create.compartment.subCompartments[compartment_name][compartment_name][sub_c.name]["input"] = joined;
+			  fields[sub_c.name]["value"] = joined;
+			  fields[sub_c.name]["input"] = joined;
 			  value_array.push(joined);
 			  value_array.push(ct.concatStyle);
 			}
 
-		  } else if (sc.name && sc.value) {
+          } else if (compartment_name==='Attributes' && sc.name==='Type' && sc.value==='') {
+            fields[sub_c.name] = {input:'',value:''};
+		  } else if (sc.name && (sc.value ||
+		      (compartment_name === 'Values' && sc.name === 'Name' && sc.value === '') ||
+              (compartment_name === 'Annotation' && sc.name === 'Value' && sc.value === ''))) {
 			// Flat subCompartment (existing behavior)
 			const transformer = sc.transformer || (v => v);
 			let mapped_value;
@@ -1827,7 +1943,7 @@ async function addCompartmentSubCompartments2(list, compartment_name, subcompart
 			if (typeof sc.input !== "undefined") mapped_value = sc.input;
 
 			const sc_value = buildCompartmentValue(sub_c, transformer(sc.value), mapped_value);
-			c_to_create.compartment.subCompartments[compartment_name][compartment_name][sub_c.name] = {
+			fields[sub_c.name] = {
 			  input: transformer(sc.value),
 			  value: sc_value
 			};
@@ -1840,8 +1956,8 @@ async function addCompartmentSubCompartments2(list, compartment_name, subcompart
 		} else {
           // THIS probably doesn't work
           sc_value = buildCompartmentValue(sub_c);
-          c_to_create["compartment"]["subCompartments"][compartment_name][compartment_name][sub_c.name]["input"] = sc_value;
-          c_to_create["compartment"]["subCompartments"][compartment_name][compartment_name][sub_c.name]["value"] = sc_value;
+          fields[sub_c.name]["input"] = sc_value;
+          fields[sub_c.name]["value"] = sc_value;
         };
 
         if (sc_value) {
@@ -1859,7 +1975,9 @@ async function addCompartmentSubCompartments2(list, compartment_name, subcompart
 	  // c_to_create["compartment"]["value"] = prefix + value_array.join("") + sufix;
 	  // console.log("c_to_create", c_to_create)
 	  await Compartments.insertAsync(c_to_create.compartment);
-    };
+    } else {
+      throw new Error('OWLGrEd missing grouped compartment type: ' + compartment_name);
+    }
   }
 
 function replace_newline(str) {
@@ -1940,28 +2058,28 @@ function formatCardinalityRange(restriction) {
   // return null;
 }
 
+const builtInDatatypePrefixes = {
+  "http://www.w3.org/2000/01/rdf-schema#": [
+    "Literal"
+  ],
+  "http://www.w3.org/2001/XMLSchema#": [
+    "NCName", "NMTOKEN", "Name", "anyURI", "base64Binary", "boolean",
+    "byte", "dateTime", "dateTimeStamp", "decimal", "double", "float",
+    "hexBinary", "int", "integer", "language", "long", "negativeInteger",
+    "nonNegativeInteger", "nonPositiveInteger", "normalizedString",
+    "positiveInteger", "short", "string", "token", "unsignedByte",
+    "unsignedInt", "unsignedLong", "unsignedShort", "date", "time"
+  ],
+  "http://www.w3.org/1999/02/22-rdf-syntax-ns#": [
+    "PlainLiteral", "XMLLiteral"
+  ],
+  "http://www.w3.org/2002/07/owl#": [
+    "rational", "real"
+  ]
+};
+
 function getDatatypeLocalName(iri) {
   if (!iri) return null;
-
-  const builtInDatatypePrefixes = {
-    "http://www.w3.org/2000/01/rdf-schema#": [
-      "Literal"
-    ],
-    "http://www.w3.org/2001/XMLSchema#": [
-      "NCName", "NMTOKEN", "Name", "anyURI", "base64Binary", "boolean",
-      "byte", "dateTime", "dateTimeStamp", "decimal", "double", "float",
-      "hexBinary", "int", "integer", "language", "long", "negativeInteger",
-      "nonNegativeInteger", "nonPositiveInteger", "normalizedString",
-      "positiveInteger", "short", "string", "token", "unsignedByte",
-      "unsignedInt", "unsignedLong", "unsignedShort", "date", "time"
-    ],
-    "http://www.w3.org/1999/02/22-rdf-syntax-ns#": [
-      "PlainLiteral", "XMLLiteral"
-    ],
-    "http://www.w3.org/2002/07/owl#": [
-      "rational", "real"
-    ]
-  };
 
   // Find which prefix matches
   for (const [prefix, names] of Object.entries(builtInDatatypePrefixes)) {
@@ -1976,6 +2094,39 @@ function getDatatypeLocalName(iri) {
   return null; // or iri if you prefer returning unchanged
 }
 
+// Short datatype names are reserved when reading an annotation property range.
+const shortRangeDatatypeNames = new Set([
+    ...Object.values(builtInDatatypePrefixes).flat(),
+    'duration', 'ENTITY', 'ENTITIES', 'gDay', 'gMonth', 'gMonthDay', 'gYear',
+    'gYearMonth', 'ID', 'IDREF', 'IDREFS', 'NMTOKENS', 'NOTATION', 'QName'
+]);
+
+// Annotation property endpoints can be any IRI, including a datatype or a
+// resource outside the diagram's namespaces. Keep built-in aliases unambiguous.
+function annotationPropertyEndpointName(iri, field, prefixes = {}) {
+    if (typeof iri !== 'string' || !/^[a-z][a-z0-9+.-]*:[^\s<>{}"]+$/i.test(iri)) return null;
+    const namespaces = {
+        '': prefixes[''] || prefixes[':'] || '',
+        rdf: 'http://www.w3.org/1999/02/22-rdf-syntax-ns#',
+        rdfs: 'http://www.w3.org/2000/01/rdf-schema#',
+        owl: 'http://www.w3.org/2002/07/owl#',
+        xsd: 'http://www.w3.org/2001/XMLSchema#',
+        ...prefixes
+    };
+    for (const [prefix, base] of Object.entries(namespaces).sort((a, b) => b[1].length - a[1].length)) {
+        if (!base || !iri.startsWith(base)) continue;
+        const local = iri.slice(base.length);
+        if (!/^[\p{L}\p{N}_][\p{L}\p{N}\p{M}_.-]*$/u.test(local)) continue;
+        if (prefix && prefix !== ':') {
+            if (/^(?:urn|file|mailto|tag|did)$/i.test(prefix) || prefix === '_') continue;
+            return prefix + ':' + local;
+        }
+        const datatypeAlias = field === 'Range' && shortRangeDatatypeNames.has(local);
+        return datatypeAlias || local === 'Thing' || local === 'Nothing' ? ':' + local : local;
+    }
+    return '<' + iri + '>';
+}
+
 // convert IRI to prefixed name ---
 function iriToPrefixed(iri, prefixes = {}) {
   for (const [prefix, base] of Object.entries(prefixes)) {
@@ -1984,7 +2135,7 @@ function iriToPrefixed(iri, prefixes = {}) {
 
       // Rule 2: default prefix ("" or ":") → just the local name
       if (prefix === '' || prefix === ':') {
-        return local;
+        return local || ':';
       }
 
       // Rule 1: normal prefix → prefix:localName
@@ -2030,8 +2181,7 @@ function buildCompartmentValue(compart_type, input, mapped_value, elemStyleId, c
 	  	// console.log("add_one_compartment", list, compartmentName, input, value)
 	let compartment_type = await CompartmentTypes.findOneAsync({elementTypeId: list.element_type_id, name:compartmentName});
 	if (!compartment_type) {
-		console.error("No compartment type", compartmentName);
-		return;
+		throw new Error('OWLGrEd missing compartment type: ' + compartmentName);
 	}
 
 	let style_obj = compartment_type["styles"][0];
@@ -2282,161 +2432,118 @@ function transformProperties(data, prefixes) {
     .filter(Boolean);
 }
 
-function parseQuotedListExpression(expr) {
-  if (typeof expr !== "string") return [];
+function projectClassifierViews(ontology, views, settings) {
+  const classes = new Set(views.filter(view => view.mode.startsWith('Individual enumeration')).map(view => view.iri));
+  const datatypes = new Set(views.filter(view => view.mode === 'Datatype enumeration (DataOneOf)').map(view => view.iri));
+  if (!views.length) return {classes, datatypes};
 
-  const result = [];
-  const re = /"((?:\\.|[^"\\])*)"/g;
+  const hide = new Map();
+  const schemes = new Map();
+  const distinct = [];
+  const skos = 'http://www.w3.org/2004/02/skos/core#';
+  const coveredProperties = new Set();
+  const showObjectProperties = settings?.showObjectProperties !== false;
+  const represent = (iri, type) => {
+    if (!hide.has(iri)) hide.set(iri, new Set());
+    hide.get(iri).add(type);
+  };
 
-  let match;
-  while ((match = re.exec(expr)) !== null) {
-    result.push(
-      match[1]
-        .replace(/\\"/g, '"')
-        .replace(/\\\\/g, "\\")
-    );
-  }
-
-  return result;
-}
-
-// For strings like:
-// ( Male, Female )
-// ({ Male, Female })
-// { Male, Female }
-// ( Male Female )
-function parseUnquotedListExpression(expr) {
-  if (typeof expr !== "string") return [];
-
-  let text = expr.trim();
-
-  // Remove surrounding ({ ... }) form
-  if (text.startsWith("({") && text.endsWith("})")) {
-    text = text.slice(2, -2).trim();
-  }
-  // Remove surrounding { ... } form
-  else if (text.startsWith("{") && text.endsWith("}")) {
-    text = text.slice(1, -1).trim();
-  }
-  // Remove surrounding ( ... ) form
-  else if (text.startsWith("(") && text.endsWith(")")) {
-    text = text.slice(1, -1).trim();
-  }
-
-  return text
-    .split(/[,\s]+/)
-    .map(x => x.trim())
-    .filter(Boolean);
-}
-
-function removeIndividualsByInstances(individuals, instances) {
-  if (!individuals || typeof individuals !== "object") return individuals;
-  if (!Array.isArray(instances)) return individuals;
-
-  for (const iri of instances) {
-    delete individuals[iri];
-  }
-
-  return individuals;
-}
-
-function removeIndividualListByClass(individualList, classIri){
-  for (const iri of Object.keys(individualList)) {
-    if(iri === classIri) delete individualList[iri];
-  }
-
-  return individualList;
-}
-
-function moveObjectPropertiesWithClassRangeToDataProperties(ontology, classIri) {
-  if (!ontology?.classes || !ontology?.objectProperties) return ontology;
-
-  for (const [propIri, prop] of Object.entries(ontology.objectProperties)) {
-    const domainIri = prop.domain?.[0];
-    const rangeIri = prop.range?.[0];
-
-    if (!domainIri || !rangeIri) continue;
-
-    const rangeClass = ontology.classes[rangeIri];
-    const domainClass = ontology.classes[domainIri];
-
-    // Move only if the object property range is a class in ontology.classes
-    if (!rangeClass || !domainClass) continue;
-	
-	// if (rangeIri !== classIri) continue;
-
-    const dataPropertyRow = [
-      {
-        name: "Name",
-        value: prop.prefixed || iriToLocalName(prop.iri)
-      },
-      {
-        name: "Type",
-        value: rangeClass.prefixed || iriToLocalName(rangeIri)
-      },
-      {
-        name: "Multiplicity",
-        value: ""
-      },
-      {
-        name: "Annotation",
-        input: "",
-        value: JSON.stringify(prop.annotations || [])
-      },
-      {
-        name: "IsFunctional",
-        value: String(!!prop.characteristics?.FunctionalProperty)
-      },
-      {
-        name: "EquivalentProperties",
-        input: "",
-        value: JSON.stringify(prop.equivalentProperties || [])
-      },
-      {
-        name: "SuperProperties",
-        input: "",
-        value: JSON.stringify(prop.superProperties || [])
-      },
-      {
-        name: "DisjointProperties",
-        input: "",
-        value: JSON.stringify(prop.disjointProperties || [])
-      }
-    ];
-
-    domainClass.dataProperties ||= [];
-
-    const alreadyExists = domainClass.dataProperties.some(row =>
-      Array.isArray(row) &&
-      row.some(c => c.name === "Name" && c.value === dataPropertyRow[0].value)
-    );
-
-    if (!alreadyExists) {
-      domainClass.dataProperties.push(dataPropertyRow);
+  for (const view of views) {
+    if (datatypes.has(view.iri)) continue;
+    const members = new Set(view.values);
+    if (view.scheme) {
+      schemes.set(view.scheme, members);
+      represent(view.scheme, skos + 'ConceptScheme');
     }
-
-    // Remove the property from domain class objectProperties
-    domainClass.objectProperties = (domainClass.objectProperties || [])
-      .filter(x => x !== propIri);
-
-    // Remove the property from range class objectProperties
-    rangeClass.objectProperties = (rangeClass.objectProperties || [])
-      .filter(x => x !== propIri);
-
-    // Remove from ontology.objectProperties
-    // delete ontology.objectProperties[propIri];
+    for (const member of members) {
+      if (view.scheme) represent(member, skos + 'Concept');
+      if (classes.has(view.iri)) represent(member, view.iri);
+    }
+    if (view.different) distinct.push(members);
+    if (!showObjectProperties) continue;
+    for (const {property, domain, restriction} of view.uses ?? []) {
+      if (coveredProperties.has(property) || classes.has(domain) ||
+          !addClassifierAttribute(ontology, property, domain, view.iri, settings)) continue;
+      coveredProperties.add(property);
+      const cls = ontology.classes[domain];
+      const expression = cls.superClassBlankExpressions?.[restriction];
+      if (expression && cls.superClasses) {
+        cls.superClasses = cls.superClasses.filter(row => row[0]?.value !== expression);
+      }
+    }
   }
 
-  return ontology;
+  // Preserve unrelated property definitions and their chosen representation.
+  for (const [iri, property] of Object.entries(ontology.objectProperties)) {
+    if (!showObjectProperties || coveredProperties.has(iri) || property.domain?.length !== 1 ||
+        classes.has(property.domain[0]) || property.range?.length !== 1 ||
+        !classes.has(property.range[0])) continue;
+    if (addClassifierAttribute(ontology, iri, property.domain[0], property.range[0], settings)) {
+      coveredProperties.add(iri);
+    }
+  }
+  for (const iri of coveredProperties) delete ontology.objectProperties[iri];
+
+  // Membership and distinctness represented by a classifier do not need
+  // separate individual boxes or links. Keep members used in other facts.
+  const keep = new Set();
+  ontology.objectPropertyAssertions = (ontology.objectPropertyAssertions ?? []).filter(assertion => {
+    if (assertion.iri === skos + 'inScheme' && !assertion.negative &&
+        schemes.get(assertion.target)?.has(assertion.source)) return false;
+    keep.add(assertion.source);
+    keep.add(assertion.target);
+    return true;
+  });
+  ontology.allDifferent = (ontology.allDifferent ?? []).filter(group =>
+    !distinct.some(members => group.every(iri => members.has(iri))));
+  for (const group of [...ontology.allDifferent, ...(ontology.sameAsIndivids ?? [])]) {
+    for (const iri of group) keep.add(iri);
+  }
+
+  const isRepresented = (individual, iri) => {
+    const represented = hide.get(iri);
+    return represented && !keep.has(iri) && !individual.label &&
+      !individual.annotations?.length && !individual.dataFacts?.length &&
+      individual.types?.every(type => represented.has(type)) !== false;
+  };
+  const representedNames = new Set();
+  for (const [iri, individual] of Object.entries(ontology.individuals)) {
+    if (!isRepresented(individual, iri)) continue;
+    representedNames.add(individual.prefixed);
+    delete ontology.individuals[iri];
+  }
+  for (const cls of Object.values(ontology.classes)) {
+    if (cls.individuals?.length) {
+      cls.individuals = cls.individuals.filter(row => !representedNames.has(row[0]?.input));
+    }
+  }
+  for (const [iri, individuals] of Object.entries(ontology.individualList ?? {})) {
+    const remaining = individuals.filter(individual => !isRepresented(individual, individual.iri));
+    if (remaining.length) ontology.individualList[iri] = remaining;
+    else delete ontology.individualList[iri];
+  }
+  return {classes, datatypes};
 }
 
-function iriToLocalName(iri) {
-  if (!iri || typeof iri !== "string") return iri;
-  const hashIndex = iri.lastIndexOf("#");
-  if (hashIndex !== -1) return iri.slice(hashIndex + 1);
-
-  const slashIndex = iri.lastIndexOf("/");
-  if (slashIndex !== -1) return iri.slice(slashIndex + 1);
-
-  return iri;
+function addClassifierAttribute(ontology, iri, domainIri, classifierIri, settings) {
+  const property = ontology.objectProperties[iri];
+  const domain = ontology.classes[domainIri];
+  if (!property || !domain || property.domain?.length !== 1 || property.range?.length !== 1 ||
+      property.Qualifiers?.length || property.inverseOf?.length || property.propertyChains?.length ||
+      Object.entries(property.characteristics ?? {}).some(([key, value]) => key !== 'FunctionalProperty' && value)) return false;
+  domain.dataProperties ||= [];
+  const name = property.prefixed || iriToPrefixed(iri, ontology.prefixes);
+  if (!domain.dataProperties.some(row => Array.isArray(row) && row[0]?.value === name)) {
+    domain.dataProperties.push([
+      {name: 'Name', value: name},
+      {name: 'Type', value: iriToPrefixed(classifierIri, ontology.prefixes)},
+      {name: 'Multiplicity', value: property.multiplicity || ''},
+      {name: 'Annotation', input: '', value: JSON.stringify(settings?.showObjectPropertyAnnotations === false ? [] : property.annotations ?? [])},
+      {name: 'IsFunctional', value: String(Boolean(property.FunctionalProperty ?? property.characteristics?.FunctionalProperty))},
+      {name: 'EquivalentProperties', input: '', value: JSON.stringify(property.equivalentProperties ?? [])},
+      {name: 'SuperProperties', input: '', value: JSON.stringify(property.superProperties ?? [])},
+      {name: 'DisjointProperties', input: '', value: JSON.stringify(property.disjointProperties ?? [])}
+    ]);
+  }
+  return true;
 }

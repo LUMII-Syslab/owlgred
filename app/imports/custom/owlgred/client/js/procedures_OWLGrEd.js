@@ -2,7 +2,7 @@ import { Interpreter } from '/imports/client/lib/interpreter'
 import { Utilities } from '/imports/platform/client/js/utilities/utils.js'
 import { Projects, Elements, Compartments, ElementTypes, CompartmentTypes, Diagrams } from '/imports/db/platform/collections'
 import { Dialog } from '/imports/platform/client/js/interpretator/Dialog'
-import { Create_New_OWLGrEd_Element, Create_OWLGrEd_Element } from './OWLGrEd_Element.js';
+import { Create_New_OWLGrEd_Element, Create_OWLGrEd_Element } from './shared/OWLGrEd_Element.js';
 
 Interpreter.customMethods({
 

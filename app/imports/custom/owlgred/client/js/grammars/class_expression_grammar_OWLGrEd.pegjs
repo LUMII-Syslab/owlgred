@@ -346,8 +346,8 @@ Digit = [0-9]
 NonNegInt = $(Digit+)
 
 /* =========================
-   QUOTED STRING (your quotedStringChars)
-   quotedStringChars = [\1-\33] / [\35-\91] / [\93-\255]
+   QUOTED STRING
+   Unescaped characters exclude double quote and backslash.
 ========================= */
 
 QuotedString
@@ -359,7 +359,7 @@ QuotedStringInner
   / "\\\""
 
 QUOTED_STRING_CHARS
-  = [\u0001-\u0021\u0023-\u005B\u005D-\uFFFF]
+  = [^"\\]
 
 /* =========================
    LANGUAGE TAG

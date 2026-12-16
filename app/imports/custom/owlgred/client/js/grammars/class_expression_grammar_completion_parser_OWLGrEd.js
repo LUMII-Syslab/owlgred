@@ -1,4 +1,4 @@
-const { Create_OWLGrEd_Element } = require("../OWLGrEd_Element");
+const { Create_OWLGrEd_Element } = require("../shared/OWLGrEd_Element");
 const { Elements, ElementTypes, Diagrams } = require("/imports/db/platform/collections");
 
   "use strict";
@@ -296,8 +296,8 @@ const { Elements, ElementTypes, Diagrams } = require("/imports/db/platform/colle
         peg$c208 = { type: "literal", value: "\\\\", description: "\"\\\\\\\\\"" },
         peg$c209 = "\\\"",
         peg$c210 = { type: "literal", value: "\\\"", description: "\"\\\\\\\"\"" },
-        peg$c211 = /^[\x01-!#-[\]-\uFFFF]/,
-        peg$c212 = { type: "class", value: "[\\u0001-\\u0021\\u0023-\\u005B\\u005D-\\uFFFF]", description: "[\\u0001-\\u0021\\u0023-\\u005B\\u005D-\\uFFFF]" },
+        peg$c211 = /^[^"\\]/,
+        peg$c212 = { type: "class", value: "[^\"\\\\]", description: "[^\"\\\\]" },
         peg$c213 = /^[A-Za-z0-9\-]/,
         peg$c214 = { type: "class", value: "[A-Za-z0-9\\-]", description: "[A-Za-z0-9\\-]" },
         peg$c215 = async function(iri) { return iri; },

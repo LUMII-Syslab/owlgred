@@ -3,7 +3,7 @@ import { ReactiveVar } from 'meteor/reactive-var';
 import { Elements, Compartments, CompartmentTypes } from '/imports/db/platform/collections';
 import { Dialog } from '/imports/platform/client/js/interpretator/Dialog';
 import { Utilities } from '/imports/platform/client/js/utilities/utils.js';
-import { Create_OWLGrEd_Element } from '../js/OWLGrEd_Element.js';
+import { Create_OWLGrEd_Element } from '../js/shared/OWLGrEd_Element.js';
 
 import './add_keys_form_OWLGrEd.html';
 

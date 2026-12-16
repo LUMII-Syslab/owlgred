@@ -2,7 +2,7 @@ import { Template } from 'meteor/templating';
 import { ReactiveVar } from 'meteor/reactive-var';
 import { Elements, Compartments, CompartmentTypes } from '/imports/db/platform/collections';
 import { Dialog } from '/imports/platform/client/js/interpretator/Dialog';
-import { Create_OWLGrEd_Element } from '../js/OWLGrEd_Element.js';
+import { Create_OWLGrEd_Element } from '../js/shared/OWLGrEd_Element.js';
 
 import './add_property_chain_form_OWLGrEd.html';
 

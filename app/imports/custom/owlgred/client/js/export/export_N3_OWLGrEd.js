@@ -1,5 +1,5 @@
 import { DataFactory, Writer, Store } from 'n3';
-import { convertLegacyQualifiers, OWLGRED_EXT, reifies } from '../qualifiersRdf12_OWLGrEd.js';
+import { convertLegacyQualifiers, OWLGRED_EXT, reifies } from '../shared/qualifiersRdf12_OWLGrEd.js';
 const { namedNode, literal, quad, blankNode } = DataFactory;
 
 let namespaceTable = {}

@@ -1,0 +1,82 @@
+<template name="owlgredImportAxiomInventory">
+  <div aria-label="Import inventory" role="group">
+    {{#each actions}}
+      <button type="button" class="btn btn-default btn-sm btn-block owlgred-import-inventory-category"
+        data-category="{{category}}" aria-expanded="{{expanded}}" style="white-space: normal">
+        {{label}}
+      </button>
+    {{/each}}
+
+    {{#with inventoryView}}
+      <div style="margin-top: 10px; overflow-wrap: anywhere">
+        {{#if loading}}
+          <p class="text-muted" role="status">Loading axioms…</p>
+        {{else if error}}
+          <p class="text-danger" role="alert">{{error}}</p>
+        {{else if disabled}}
+          <p class="text-muted" role="status">Recording for this inventory category was disabled.</p>
+        {{else if unavailable}}
+          <p class="text-muted" role="status">This diagram has no saved axiom inventory.</p>
+        {{else if empty}}
+          <p class="text-muted" role="status">No axioms in this category.</p>
+        {{else}}
+          <p class="text-muted" role="status">{{totalLabel}}</p>
+          <div role="region" aria-label="Inventory results" tabindex="0"
+            style="max-height: min(45vh, 30rem); overflow-y: auto; overscroll-behavior: contain">
+            {{#each groups}}
+              <details style="margin-bottom: 8px">
+                <summary style="cursor: pointer">{{label}} ({{count}})</summary>
+                {{#if subgroups}}
+                  {{#each subgroups}}
+                    <details style="margin-left: 12px; margin-top: 4px">
+                      <summary style="cursor: pointer">{{label}} ({{count}})</summary>
+                      {{> owlgredImportInventoryAxiomList}}
+                    </details>
+                  {{/each}}
+                {{else}}
+                  {{> owlgredImportInventoryAxiomList}}
+                {{/if}}
+              </details>
+            {{/each}}
+          </div>
+        {{/if}}
+      </div>
+    {{/with}}
+  </div>
+</template>
+
+<template name="owlgredImportInventoryAxiomList">
+  <ul class="list-unstyled" style="padding-left: 12px; margin-top: 4px">
+    {{#each axioms}}
+      <li>{{> owlgredImportInventoryAxiom}}</li>
+    {{/each}}
+  </ul>
+</template>
+
+<template name="owlgredImportInventoryAxiom">
+  <button type="button" class="btn btn-link btn-sm owlgred-import-inventory-axiom" aria-expanded="{{expanded}}"
+    style="padding-left: 0; white-space: normal; text-align: left; max-width: 100%">
+    {{type}}{{#if ownerLabel}} <small title="{{owner}}">({{ownerLabel}})</small>{{/if}}
+  </button>
+  {{#if settingText}}
+    <div><small class="text-muted">{{settingText}}</small></div>
+  {{/if}}
+  {{#if partial}}
+    <div><small class="text-muted">Missing part: {{partial}}</small></div>
+  {{/if}}
+  {{#if reasonText}}
+    <div><small class="text-muted">{{reasonText}}</small></div>
+  {{/if}}
+  {{#with axiomView}}
+    {{#if loading}}
+      <p class="text-muted" role="status">Loading axiom…</p>
+    {{else if error}}
+      <p class="text-danger" role="alert">{{error}}</p>
+    {{else if text}}
+      <small class="text-muted">{{format}}</small>
+      <pre style="white-space: pre-wrap; overflow-wrap: anywhere">{{text}}</pre>
+    {{else}}
+      <p class="text-muted">Source text is unavailable for this entry.</p>
+    {{/if}}
+  {{/with}}
+</template>

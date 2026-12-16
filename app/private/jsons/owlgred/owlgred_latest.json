@@ -210,6 +210,10 @@
             "procedure": "openOWLGrEdExportDiagram"
           },
           {
+            "item": "Sync Ontolofy from File",
+            "procedure": "loadOntologyOWLGrEd"
+          },
+          {
             "item": "Layout ...",
             "procedure": "ComputeLayout",
             "subMenu": [
@@ -315,7 +319,30 @@
           "index": 1
         }
       ],
-      "compartmentTypes": [],
+      "compartmentTypes": [
+        {
+          "object": {
+            "_id": "9t4m8kHcQn7B5sVx3",
+            "toolId": "cHSidEZPTvZRSFFtZ",
+            "versionId": "EtJZ6WzJNMpthfpC3",
+            "diagramTypeId": "Ca5nHdCHmkBgxxSgd",
+            "diagramId": "YmsfLsQHNYsgFDJab",
+            "dialogTabId": "tGQ7awaZy8SnifMgd",
+            "name": "Import inventory",
+            "label": "Import inventory",
+            "index": 1,
+            "tabIndex": 1,
+            "noRepresentation": true,
+            "isObjectRepresentation": false,
+            "inputType": {
+              "type": "custom",
+              "templateName": "owlgredImportAxiomInventory"
+            },
+            "extensionPoints": [],
+            "subCompartmentTypes": []
+          }
+        }
+      ],
       "boxTypes": [
         {
           "object": {
@@ -691,9 +718,9 @@
                   {
                     "extensionPoint": "dynamicDropDown"
                   },
-				  {
-                     "extensionPoint": "processKeyStroke",
-                     "procedure": "expressionAutoCompletion"
+                  {
+                    "extensionPoint": "processKeyStroke",
+                    "procedure": "expressionAutoCompletion"
                   }
                 ],
                 "subCompartmentTypes": [
@@ -701,12 +728,12 @@
                     "_id": "xber0cjcm8tfq7yzavuh3rag",
                     "name": "EquivalentClasses",
                     "extensionPoints": [
-					  {
-						 "extensionPoint": "processKeyStroke",
-						 "procedure": "expressionAutoCompletion"
-					  }
-					],
-                    "prefix": "≡ ",
+                      {
+                        "extensionPoint": "processKeyStroke",
+                        "procedure": "expressionAutoCompletion"
+                      }
+                    ],
+                    "prefix": "\u2261 ",
                     "suffix": null,
                     "defaultValue": null,
                     "subCompartmentTypes": [
@@ -715,11 +742,11 @@
                         "index": 1,
                         "name": "EquivalentClass",
                         "extensionPoints": [
-						  {
-							 "extensionPoint": "processKeyStroke",
-							 "procedure": "expressionAutoCompletion"
-						  }
-						],
+                          {
+                            "extensionPoint": "processKeyStroke",
+                            "procedure": "expressionAutoCompletion"
+                          }
+                        ],
                         "prefix": null,
                         "suffix": null,
                         "defaultValue": null,
@@ -884,11 +911,11 @@
                         "index": 1,
                         "name": "SuperClass",
                         "extensionPoints": [
-						  {
-							 "extensionPoint": "processKeyStroke",
-							 "procedure": "expressionAutoCompletion"
-						  }
-						],
+                          {
+                            "extensionPoint": "processKeyStroke",
+                            "procedure": "expressionAutoCompletion"
+                          }
+                        ],
                         "prefix": null,
                         "suffix": null,
                         "defaultValue": null,
@@ -1056,11 +1083,11 @@
                         "index": 1,
                         "name": "DisjointClass",
                         "extensionPoints": [
-						  {
-							 "extensionPoint": "processKeyStroke",
-							 "procedure": "expressionAutoCompletion"
-						  }
-						],
+                          {
+                            "extensionPoint": "processKeyStroke",
+                            "procedure": "expressionAutoCompletion"
+                          }
+                        ],
                         "prefix": null,
                         "suffix": null,
                         "defaultValue": null,
@@ -1531,7 +1558,7 @@
                             "extensionPoint": "dynamicDropDown",
                             "procedure": "defaultTypesOwlgred"
                           },
-						  {
+                          {
                             "extensionPoint": "processKeyStroke",
                             "procedure": "typeExpressionAutoCompletion"
                           }
@@ -1800,7 +1827,7 @@
                 "label": "IndividualLabel"
               }
             },
-			{
+            {
               "object": {
                 "_id": "5ThCQE7U6rEZxjr5Y",
                 "toolId": "cHSidEZPTvZRSFFtZ",
@@ -1816,8 +1843,8 @@
                 "name": "VisibleIndividualCount",
                 "isObjectRepresentation": false,
                 "inputType": {
-                    "type": "input",
-                    "inputType": "text"
+                  "type": "input",
+                  "inputType": "text"
                 },
                 "styles": [
                   {
@@ -2307,12 +2334,12 @@
                 ],
                 "subCompartmentTypes": [],
                 "label": "Label",
-				"type": "text",
+                "type": "text",
                 "prefix": null,
-				"suffix": null
+                "suffix": null
               }
             },
-			{
+            {
               "object": {
                 "_id": "s7WT6uLJaSTtoa0IS",
                 "toolId": "cHSidEZPTvZRSFFtZ",
@@ -2444,7 +2471,7 @@
                 "type": "horizontalLine"
               }
             },
-			{
+            {
               "object": {
                 "_id": "7T1tUmVn3c1rURstT",
                 "toolId": "cHSidEZPTvZRSFFtZ",
@@ -2550,7 +2577,7 @@
                 "label": "Values"
               }
             },
-			{
+            {
               "object": {
                 "_id": "HKexIdH19AquMOyVX",
                 "toolId": "cHSidEZPTvZRSFFtZ",
@@ -2698,7 +2725,7 @@
                 "dialogTabId": "9nl7Nby64lCCKv6Cu",
                 "name": "ExportMode",
                 "isObjectRepresentation": false,
-				"inputType": {
+                "inputType": {
                   "type": "radio",
                   "inputType": "text",
                   "values": [
@@ -2755,7 +2782,7 @@
                   },
                   {
                     "extensionPoint": "afterUpdate",
-					"procedure": "setClassifierTypeOwlgred"
+                    "procedure": "setClassifierTypeOwlgred"
                   },
                   {
                     "extensionPoint": "dynamicPrefix"
@@ -2772,7 +2799,7 @@
                 ],
                 "subCompartmentTypes": [],
                 "label": "Export mode",
-				"defaultValue": "Individual enumeration",
+                "defaultValue": "Individual enumeration",
                 "prefix": null,
                 "suffix": null
               }
@@ -2792,9 +2819,7 @@
                 "dialogTabId": "9nl7Nby64lCCKv6Cu",
                 "name": "ClosedClassifier",
                 "isObjectRepresentation": false,
-                "inputType": {
-                  
-                },
+                "inputType": {},
                 "styles": [
                   {
                     "name": "Default",
@@ -2857,8 +2882,7 @@
                 "dialogTabId": "9nl7Nby64lCCKv6Cu",
                 "name": "DifferentIndividuals",
                 "isObjectRepresentation": false,
-                "inputType": {
-                },
+                "inputType": {},
                 "styles": [
                   {
                     "name": "Default",
@@ -2905,8 +2929,8 @@
                 "prefix": "{",
                 "suffix": "}"
               }
-            }    
-            ],
+            }
+          ],
           "dialog": [
             {
               "_id": "9nl7Nby64lCCKv6Cu",
@@ -4869,7 +4893,7 @@
             },
             {
               "object": {
-                "_id": "NFk9W6MZh3N75ok3J",
+                "_id": "ZLqtVsN7beeNN1pUz",
                 "toolId": "cHSidEZPTvZRSFFtZ",
                 "versionId": "EtJZ6WzJNMpthfpC3",
                 "diagramTypeId": "Ca5nHdCHmkBgxxSgd",
@@ -4880,27 +4904,27 @@
                 "noRepresentation": false,
                 "tabIndex": 3,
                 "dialogTabId": "aXfp47iiNPt8bL5K6",
-                "name": "AnnotationType",
+                "name": "Annotation",
                 "description": "",
                 "prefix": "",
                 "suffix": "",
                 "defaultValue": "",
                 "isObjectRepresentation": false,
                 "inputType": {
-                  "type": "combobox",
-                  "values": []
+                  "type": "custom",
+                  "templateName": "multiField"
                 },
                 "styles": [
                   {
                     "name": "Default",
-                    "id": "1feea64059251644acd535e7",
+                    "id": "2da4611fc3b51efa6832786",
                     "style": {
-                      "align": "center",
-                      "fill": "white",
-                      "padding": 0,
+                      "align": "left",
+                      "fill": "#000000",
+                      "padding": "0",
                       "placement": "start-left",
-                      "visible": "false",
-                      "fontSize": 15,
+                      "visible": false,
+                      "fontSize": 10,
                       "fontStyle": "normal",
                       "fontFamily": "Arial",
                       "fontVariant": "normal"
@@ -4937,83 +4961,63 @@
                     "procedure": ""
                   }
                 ],
-                "type": "text",
-                "label": "AnnotationType"
-              }
-            },
-            {
-              "object": {
-                "_id": "pjQ7xpxkFQT6xQ7kr",
-                "toolId": "cHSidEZPTvZRSFFtZ",
-                "versionId": "EtJZ6WzJNMpthfpC3",
-                "diagramTypeId": "Ca5nHdCHmkBgxxSgd",
-                "diagramId": "YmsfLsQHNYsgFDJab",
-                "elementTypeId": "mbvfcx2rE8aYcMQuN",
-                "elementId": "auCDshDs3Ts2seKJt",
-                "index": 4,
-                "noRepresentation": false,
-                "tabIndex": 5,
-                "dialogTabId": "aXfp47iiNPt8bL5K6",
-                "name": "ValueLanguage",
-                "description": "",
-                "prefix": "(",
-                "suffix": ")",
-                "defaultValue": "",
-                "isObjectRepresentation": false,
-                "inputType": {
-                  "type": "input",
-                  "inputType": "text",
-                  "placeholder": ""
-                },
-                "styles": [
+                "subCompartmentTypes": [
                   {
-                    "name": "Default",
-                    "id": "0d145350f4cf35777af49d91",
-                    "style": {
-                      "align": "center",
-                      "fill": "white",
-                      "padding": 0,
-                      "placement": "start-left",
-                      "visible": "false",
-                      "fontSize": 15,
-                      "fontStyle": "normal",
-                      "fontFamily": "Arial",
-                      "fontVariant": "normal"
-                    }
-                  }
-                ],
-                "extensionPoints": [
-                  {
-                    "extensionPoint": "beforeUpdate",
-                    "procedure": ""
+                    "_id": "9666b6a67092e4c86101541",
+                    "index": 1,
+                    "name": "AnnotationType",
+                    "extensionPoints": [
+                      {
+                        "extensionPoint": "dynamicDropDown",
+                        "procedure": "annotationTypesOwlgred"
+                      }
+                    ],
+                    "prefix": null,
+                    "suffix": ": ",
+                    "defaultValue": null,
+                    "inputType": {
+                      "type": "combobox"
+                    },
+                    "subCompartmentTypes": [],
+                    "label": "AnnotationType"
                   },
                   {
-                    "extensionPoint": "update",
-                    "procedure": "UpdateCompartment"
+                    "_id": "142e84936da95e0496dbed8",
+                    "index": 3,
+                    "name": "Value",
+                    "extensionPoints": [],
+                    "prefix": "\"",
+                    "suffix": "\"",
+                    "defaultValue": null,
+                    "inputType": {
+                      "type": "input",
+                      "inputType": "text"
+                    },
+                    "subCompartmentTypes": [],
+                    "label": "Value"
                   },
                   {
-                    "extensionPoint": "afterUpdate",
-                    "procedure": ""
-                  },
-                  {
-                    "extensionPoint": "dynamicPrefix",
-                    "procedure": ""
-                  },
-                  {
-                    "extensionPoint": "dynamicSuffix",
-                    "procedure": ""
-                  },
-                  {
-                    "extensionPoint": "dynamicDefaultValue",
-                    "procedure": ""
-                  },
-                  {
-                    "extensionPoint": "dynamicDropDown",
-                    "procedure": ""
+                    "_id": "d274a7c775f0bab254155b9",
+                    "index": 4,
+                    "name": "Language",
+                    "extensionPoints": [
+                      {
+                        "extensionPoint": "dynamicDropDown",
+                        "procedure": "languageValuesOwlgred"
+                      }
+                    ],
+                    "prefix": "@",
+                    "suffix": null,
+                    "defaultValue": null,
+                    "inputType": {
+                      "type": "combobox"
+                    },
+                    "subCompartmentTypes": [],
+                    "label": "Language"
                   }
                 ],
                 "type": "text",
-                "label": "ValueLanguage"
+                "label": "Annotation"
               }
             }
           ],
@@ -5695,8 +5699,8 @@
               "Declaration(AnnotationProperty($getAnnotationProperty(/Name)))",
               "AnnotationAssertion(rdfs:comment $getUri(/Name) $value(/Comment))",
               "SubAnnotationPropertyOf($getAnnotationProperty(/Name) /SuperProperties:$getExpression(/SuperProperty))",
-              "AnnotationPropertyDomain($getAnnotationProperty(/Name) $getAnnotationProperty(/Domain))",
-              "AnnotationPropertyRange($getAnnotationProperty(/Name) $getAnnotationProperty(/Range))"
+              "AnnotationPropertyDomain($getAnnotationProperty(/Name) /Domain:$getAnnotationProperty(/Domain))",
+              "AnnotationPropertyRange($getAnnotationProperty(/Name) /Range:$getAnnotationProperty(/Range))"
             ]
           },
           "compartmentTypes": [
@@ -6077,8 +6081,9 @@
                 "name": "Domain",
                 "isObjectRepresentation": false,
                 "inputType": {
-                  "type": "input",
-                  "inputType": "text"
+                  "type": "custom",
+                  "inputType": "text",
+                  "templateName": "multiField"
                 },
                 "styles": [
                   {
@@ -6122,7 +6127,36 @@
                   }
                 ],
                 "label": "Domain",
-                "prefix": "Domain: "
+                "prefix": "Domain: ",
+                "subCompartmentTypes": [
+                  {
+                    "_id": "a3fb2bf6299cb858e79acbe3",
+                    "name": "Domain",
+                    "extensionPoints": [],
+                    "prefix": "Domain: ",
+                    "suffix": null,
+                    "defaultValue": null,
+                    "subCompartmentTypes": [
+                      {
+                        "_id": "15bb0ef8ed0151d105ef47be",
+                        "index": 1,
+                        "name": "Domain",
+                        "extensionPoints": [],
+                        "prefix": null,
+                        "suffix": null,
+                        "defaultValue": null,
+                        "inputType": {
+                          "type": "input",
+                          "inputType": "text"
+                        },
+                        "subCompartmentTypes": [],
+                        "label": "Domain"
+                      }
+                    ],
+                    "label": "Domain"
+                  }
+                ],
+                "suffix": null
               }
             },
             {
@@ -6141,8 +6175,9 @@
                 "name": "Range",
                 "isObjectRepresentation": false,
                 "inputType": {
-                  "type": "input",
-                  "inputType": "text"
+                  "type": "custom",
+                  "inputType": "text",
+                  "templateName": "multiField"
                 },
                 "styles": [
                   {
@@ -6186,7 +6221,36 @@
                   }
                 ],
                 "label": "Range",
-                "prefix": "Range: "
+                "prefix": "Range: ",
+                "subCompartmentTypes": [
+                  {
+                    "_id": "564ad273d46c41495bd99266",
+                    "name": "Range",
+                    "extensionPoints": [],
+                    "prefix": "Range: ",
+                    "suffix": null,
+                    "defaultValue": null,
+                    "subCompartmentTypes": [
+                      {
+                        "_id": "305fba76982c6cd9a79457b9",
+                        "index": 1,
+                        "name": "Range",
+                        "extensionPoints": [],
+                        "prefix": null,
+                        "suffix": null,
+                        "defaultValue": null,
+                        "inputType": {
+                          "type": "input",
+                          "inputType": "text"
+                        },
+                        "subCompartmentTypes": [],
+                        "label": "Range"
+                      }
+                    ],
+                    "label": "Range"
+                  }
+                ],
+                "suffix": null
               }
             },
             {
@@ -12895,7 +12959,7 @@
                 "label": "Class"
               }
             },
-			{
+            {
               "object": {
                 "_id": "5ThCQE7U6rEZxgO3a",
                 "toolId": "cHSidEZPTvZRSFFtZ",
@@ -12911,8 +12975,8 @@
                 "name": "VisibleIndividualCount",
                 "isObjectRepresentation": false,
                 "inputType": {
-                    "type": "input",
-                    "inputType": "text"
+                  "type": "input",
+                  "inputType": "text"
                 },
                 "styles": [
                   {
@@ -12958,7 +13022,7 @@
                 "subCompartmentTypes": [],
                 "label": "Visible individual count"
               }
-            },  
+            },
             {
               "object": {
                 "_id": "nGRjFyviG39W7d8MX",
@@ -16394,7 +16458,137 @@
             ],
             "lineType": "Orthogonal"
           },
-          "compartmentTypes": [],
+          "compartmentTypes": [
+            {
+              "object": {
+                "_id": "zXtP5rF9TiiVkfCht",
+                "toolId": "cHSidEZPTvZRSFFtZ",
+                "versionId": "EtJZ6WzJNMpthfpC3",
+                "diagramTypeId": "Ca5nHdCHmkBgxxSgd",
+                "diagramId": "YmsfLsQHNYsgFDJab",
+                "elementTypeId": "Dp8gtAtp4iHJ6fX6t",
+                "elementId": "GxMXjDMQcgnQ6KbDd",
+                "index": 3,
+                "noRepresentation": false,
+                "tabIndex": 3,
+                "dialogTabId": "Y5CWvBGasaZb84w9Y",
+                "name": "Annotation",
+                "description": "",
+                "prefix": "",
+                "suffix": "",
+                "defaultValue": "",
+                "isObjectRepresentation": false,
+                "inputType": {
+                  "type": "custom",
+                  "templateName": "multiField"
+                },
+                "styles": [
+                  {
+                    "name": "Default",
+                    "id": "13eaec1cdcd425194a470357",
+                    "style": {
+                      "align": "left",
+                      "fill": "#000000",
+                      "padding": "0",
+                      "placement": "end-right",
+                      "visible": false,
+                      "fontSize": 10,
+                      "fontStyle": "normal",
+                      "fontFamily": "Arial",
+                      "fontVariant": "normal"
+                    }
+                  }
+                ],
+                "extensionPoints": [
+                  {
+                    "extensionPoint": "beforeUpdate",
+                    "procedure": ""
+                  },
+                  {
+                    "extensionPoint": "update",
+                    "procedure": "UpdateCompartment"
+                  },
+                  {
+                    "extensionPoint": "afterUpdate",
+                    "procedure": ""
+                  },
+                  {
+                    "extensionPoint": "dynamicPrefix",
+                    "procedure": ""
+                  },
+                  {
+                    "extensionPoint": "dynamicSuffix",
+                    "procedure": ""
+                  },
+                  {
+                    "extensionPoint": "dynamicDefaultValue",
+                    "procedure": ""
+                  },
+                  {
+                    "extensionPoint": "dynamicDropDown",
+                    "procedure": ""
+                  }
+                ],
+                "subCompartmentTypes": [
+                  {
+                    "_id": "ae690ae6e6c004e842638019",
+                    "index": 1,
+                    "name": "AnnotationType",
+                    "extensionPoints": [
+                      {
+                        "extensionPoint": "dynamicDropDown",
+                        "procedure": "annotationTypesOwlgred"
+                      }
+                    ],
+                    "prefix": null,
+                    "suffix": ": ",
+                    "defaultValue": null,
+                    "inputType": {
+                      "type": "combobox"
+                    },
+                    "subCompartmentTypes": [],
+                    "label": "AnnotationType"
+                  },
+                  {
+                    "_id": "0050949a658a45286658652a",
+                    "index": 3,
+                    "name": "Value",
+                    "extensionPoints": [],
+                    "prefix": "\"",
+                    "suffix": "\"",
+                    "defaultValue": null,
+                    "inputType": {
+                      "type": "input",
+                      "inputType": "text"
+                    },
+                    "subCompartmentTypes": [],
+                    "label": "Value"
+                  },
+                  {
+                    "_id": "b180a07b8f72fa1033ca9a4c",
+                    "index": 4,
+                    "name": "Language",
+                    "extensionPoints": [
+                      {
+                        "extensionPoint": "dynamicDropDown",
+                        "procedure": "languageValuesOwlgred"
+                      }
+                    ],
+                    "prefix": "@",
+                    "suffix": null,
+                    "defaultValue": null,
+                    "inputType": {
+                      "type": "combobox"
+                    },
+                    "subCompartmentTypes": [],
+                    "label": "Language"
+                  }
+                ],
+                "type": "text",
+                "label": "Annotation"
+              }
+            }
+          ],
           "dialog": [
             {
               "_id": "Y5CWvBGasaZb84w9Y",
@@ -16839,6 +17033,135 @@
                 "label": "Label",
                 "defaultValue": "<<instanceOf>>"
               }
+            },
+            {
+              "object": {
+                "_id": "gUc3zJHRQZquHafYc",
+                "toolId": "cHSidEZPTvZRSFFtZ",
+                "versionId": "EtJZ6WzJNMpthfpC3",
+                "diagramTypeId": "Ca5nHdCHmkBgxxSgd",
+                "diagramId": "YmsfLsQHNYsgFDJab",
+                "elementTypeId": "tYr9LjDcwbJzfbDcK",
+                "elementId": "BiFKffBhdKa4NEPuk",
+                "index": 3,
+                "noRepresentation": false,
+                "tabIndex": 3,
+                "dialogTabId": "fY6rC2mpEJExjPrPL",
+                "name": "Annotation",
+                "description": "",
+                "prefix": "",
+                "suffix": "",
+                "defaultValue": "",
+                "isObjectRepresentation": false,
+                "inputType": {
+                  "type": "custom",
+                  "templateName": "multiField"
+                },
+                "styles": [
+                  {
+                    "name": "Default",
+                    "id": "4990f315444d3ea399eb6e36",
+                    "style": {
+                      "align": "left",
+                      "fill": "#000000",
+                      "padding": "0",
+                      "placement": "end-right",
+                      "visible": false,
+                      "fontSize": 10,
+                      "fontStyle": "normal",
+                      "fontFamily": "Arial",
+                      "fontVariant": "normal"
+                    }
+                  }
+                ],
+                "extensionPoints": [
+                  {
+                    "extensionPoint": "beforeUpdate",
+                    "procedure": ""
+                  },
+                  {
+                    "extensionPoint": "update",
+                    "procedure": "UpdateCompartment"
+                  },
+                  {
+                    "extensionPoint": "afterUpdate",
+                    "procedure": ""
+                  },
+                  {
+                    "extensionPoint": "dynamicPrefix",
+                    "procedure": ""
+                  },
+                  {
+                    "extensionPoint": "dynamicSuffix",
+                    "procedure": ""
+                  },
+                  {
+                    "extensionPoint": "dynamicDefaultValue",
+                    "procedure": ""
+                  },
+                  {
+                    "extensionPoint": "dynamicDropDown",
+                    "procedure": ""
+                  }
+                ],
+                "subCompartmentTypes": [
+                  {
+                    "_id": "4ca745497b3e4d27fcd4e78f",
+                    "index": 1,
+                    "name": "AnnotationType",
+                    "extensionPoints": [
+                      {
+                        "extensionPoint": "dynamicDropDown",
+                        "procedure": "annotationTypesOwlgred"
+                      }
+                    ],
+                    "prefix": null,
+                    "suffix": ": ",
+                    "defaultValue": null,
+                    "inputType": {
+                      "type": "combobox"
+                    },
+                    "subCompartmentTypes": [],
+                    "label": "AnnotationType"
+                  },
+                  {
+                    "_id": "8367537c92d88099716e4fee",
+                    "index": 3,
+                    "name": "Value",
+                    "extensionPoints": [],
+                    "prefix": "\"",
+                    "suffix": "\"",
+                    "defaultValue": null,
+                    "inputType": {
+                      "type": "input",
+                      "inputType": "text"
+                    },
+                    "subCompartmentTypes": [],
+                    "label": "Value"
+                  },
+                  {
+                    "_id": "7dd57f2ba81a31c62fc44752",
+                    "index": 4,
+                    "name": "Language",
+                    "extensionPoints": [
+                      {
+                        "extensionPoint": "dynamicDropDown",
+                        "procedure": "languageValuesOwlgred"
+                      }
+                    ],
+                    "prefix": "@",
+                    "suffix": null,
+                    "defaultValue": null,
+                    "inputType": {
+                      "type": "combobox"
+                    },
+                    "subCompartmentTypes": [],
+                    "label": "Language"
+                  }
+                ],
+                "type": "text",
+                "label": "Annotation"
+              }
             }
           ],
           "dialog": [
@@ -17174,7 +17497,137 @@
             },
             "lineType": "Orthogonal"
           },
-          "compartmentTypes": [],
+          "compartmentTypes": [
+            {
+              "object": {
+                "_id": "A4kMYLSqopTxq9T3k",
+                "toolId": "cHSidEZPTvZRSFFtZ",
+                "versionId": "EtJZ6WzJNMpthfpC3",
+                "diagramTypeId": "Ca5nHdCHmkBgxxSgd",
+                "diagramId": "YmsfLsQHNYsgFDJab",
+                "elementTypeId": "GTcNiygfwENhF3DFn",
+                "elementId": "pWWAPZzGmMxQenqPj",
+                "index": 3,
+                "noRepresentation": false,
+                "tabIndex": 3,
+                "dialogTabId": "oK9B25Nfb7R3TK5rA",
+                "name": "Annotation",
+                "description": "",
+                "prefix": "",
+                "suffix": "",
+                "defaultValue": "",
+                "isObjectRepresentation": false,
+                "inputType": {
+                  "type": "custom",
+                  "templateName": "multiField"
+                },
+                "styles": [
+                  {
+                    "name": "Default",
+                    "id": "b2f07b55e7b51b5740c1a85f",
+                    "style": {
+                      "align": "left",
+                      "fill": "#000000",
+                      "padding": "0",
+                      "placement": "end-right",
+                      "visible": false,
+                      "fontSize": 10,
+                      "fontStyle": "normal",
+                      "fontFamily": "Arial",
+                      "fontVariant": "normal"
+                    }
+                  }
+                ],
+                "extensionPoints": [
+                  {
+                    "extensionPoint": "beforeUpdate",
+                    "procedure": ""
+                  },
+                  {
+                    "extensionPoint": "update",
+                    "procedure": "UpdateCompartment"
+                  },
+                  {
+                    "extensionPoint": "afterUpdate",
+                    "procedure": ""
+                  },
+                  {
+                    "extensionPoint": "dynamicPrefix",
+                    "procedure": ""
+                  },
+                  {
+                    "extensionPoint": "dynamicSuffix",
+                    "procedure": ""
+                  },
+                  {
+                    "extensionPoint": "dynamicDefaultValue",
+                    "procedure": ""
+                  },
+                  {
+                    "extensionPoint": "dynamicDropDown",
+                    "procedure": ""
+                  }
+                ],
+                "subCompartmentTypes": [
+                  {
+                    "_id": "0f08e94a6e96f35152e8ad9b",
+                    "index": 1,
+                    "name": "AnnotationType",
+                    "extensionPoints": [
+                      {
+                        "extensionPoint": "dynamicDropDown",
+                        "procedure": "annotationTypesOwlgred"
+                      }
+                    ],
+                    "prefix": null,
+                    "suffix": ": ",
+                    "defaultValue": null,
+                    "inputType": {
+                      "type": "combobox"
+                    },
+                    "subCompartmentTypes": [],
+                    "label": "AnnotationType"
+                  },
+                  {
+                    "_id": "cf7b9eaff0db88fb9143a6b8",
+                    "index": 3,
+                    "name": "Value",
+                    "extensionPoints": [],
+                    "prefix": "\"",
+                    "suffix": "\"",
+                    "defaultValue": null,
+                    "inputType": {
+                      "type": "input",
+                      "inputType": "text"
+                    },
+                    "subCompartmentTypes": [],
+                    "label": "Value"
+                  },
+                  {
+                    "_id": "c5cd6a9f6a0e7cf5527ce1a3",
+                    "index": 4,
+                    "name": "Language",
+                    "extensionPoints": [
+                      {
+                        "extensionPoint": "dynamicDropDown",
+                        "procedure": "languageValuesOwlgred"
+                      }
+                    ],
+                    "prefix": "@",
+                    "suffix": null,
+                    "defaultValue": null,
+                    "inputType": {
+                      "type": "combobox"
+                    },
+                    "subCompartmentTypes": [],
+                    "label": "Language"
+                  }
+                ],
+                "type": "text",
+                "label": "Annotation"
+              }
+            }
+          ],
           "dialog": [
             {
               "_id": "oK9B25Nfb7R3TK5rA",
@@ -18221,6 +18674,264 @@
                 ],
                 "type": "text",
                 "label": "Property"
+              }
+            },
+            {
+              "object": {
+                "_id": "fiFYx95ymKVQopx56",
+                "toolId": "cHSidEZPTvZRSFFtZ",
+                "versionId": "EtJZ6WzJNMpthfpC3",
+                "diagramTypeId": "Ca5nHdCHmkBgxxSgd",
+                "diagramId": "YmsfLsQHNYsgFDJab",
+                "elementTypeId": "grfWxsysaaT8jyykL",
+                "elementId": "DLxvjwTpEXJr4bGeB",
+                "index": 5,
+                "noRepresentation": false,
+                "tabIndex": 6,
+                "dialogTabId": "HDYtKvBKjqr79CDRT",
+                "name": "Annotation",
+                "description": "",
+                "prefix": "",
+                "suffix": "",
+                "defaultValue": "",
+                "isObjectRepresentation": false,
+                "inputType": {
+                  "type": "custom",
+                  "templateName": "multiField"
+                },
+                "styles": [
+                  {
+                    "name": "Default",
+                    "id": "9464ca87e380c2d2ec9da3cd",
+                    "style": {
+                      "align": "left",
+                      "fill": "#000000",
+                      "padding": "0",
+                      "placement": "end-right",
+                      "visible": false,
+                      "fontSize": 10,
+                      "fontStyle": "normal",
+                      "fontFamily": "Arial",
+                      "fontVariant": "normal"
+                    }
+                  }
+                ],
+                "extensionPoints": [
+                  {
+                    "extensionPoint": "beforeUpdate",
+                    "procedure": ""
+                  },
+                  {
+                    "extensionPoint": "update",
+                    "procedure": "UpdateCompartment"
+                  },
+                  {
+                    "extensionPoint": "afterUpdate",
+                    "procedure": ""
+                  },
+                  {
+                    "extensionPoint": "dynamicPrefix",
+                    "procedure": ""
+                  },
+                  {
+                    "extensionPoint": "dynamicSuffix",
+                    "procedure": ""
+                  },
+                  {
+                    "extensionPoint": "dynamicDefaultValue",
+                    "procedure": ""
+                  },
+                  {
+                    "extensionPoint": "dynamicDropDown",
+                    "procedure": ""
+                  }
+                ],
+                "subCompartmentTypes": [
+                  {
+                    "_id": "5c57fd0fbd4e83127b36a207",
+                    "index": 1,
+                    "name": "AnnotationType",
+                    "extensionPoints": [
+                      {
+                        "extensionPoint": "dynamicDropDown",
+                        "procedure": "annotationTypesOwlgred"
+                      }
+                    ],
+                    "prefix": null,
+                    "suffix": ": ",
+                    "defaultValue": null,
+                    "inputType": {
+                      "type": "combobox"
+                    },
+                    "subCompartmentTypes": [],
+                    "label": "AnnotationType"
+                  },
+                  {
+                    "_id": "b026b2ee6567e67605c5a510",
+                    "index": 3,
+                    "name": "Value",
+                    "extensionPoints": [],
+                    "prefix": "\"",
+                    "suffix": "\"",
+                    "defaultValue": null,
+                    "inputType": {
+                      "type": "input",
+                      "inputType": "text"
+                    },
+                    "subCompartmentTypes": [],
+                    "label": "Value"
+                  },
+                  {
+                    "_id": "59a6858ab74f4ae0333e1fa4",
+                    "index": 4,
+                    "name": "Language",
+                    "extensionPoints": [
+                      {
+                        "extensionPoint": "dynamicDropDown",
+                        "procedure": "languageValuesOwlgred"
+                      }
+                    ],
+                    "prefix": "@",
+                    "suffix": null,
+                    "defaultValue": null,
+                    "inputType": {
+                      "type": "combobox"
+                    },
+                    "subCompartmentTypes": [],
+                    "label": "Language"
+                  }
+                ],
+                "type": "text",
+                "label": "Annotation"
+              }
+            },
+            {
+              "object": {
+                "_id": "pFOIcXjeQ4NVWemmE",
+                "toolId": "cHSidEZPTvZRSFFtZ",
+                "versionId": "EtJZ6WzJNMpthfpC3",
+                "diagramTypeId": "Ca5nHdCHmkBgxxSgd",
+                "diagramId": "YmsfLsQHNYsgFDJab",
+                "elementTypeId": "grfWxsysaaT8jyykL",
+                "elementId": "DLxvjwTpEXJr4bGeB",
+                "index": 6,
+                "noRepresentation": false,
+                "tabIndex": 7,
+                "dialogTabId": "PC3YtKFpv7zMMmqQm",
+                "name": "AnnotationInv",
+                "description": "",
+                "prefix": "",
+                "suffix": "",
+                "defaultValue": "",
+                "isObjectRepresentation": false,
+                "inputType": {
+                  "type": "custom",
+                  "templateName": "multiField"
+                },
+                "styles": [
+                  {
+                    "name": "Default",
+                    "id": "7360b2f653bf4cd7cd56220b",
+                    "style": {
+                      "align": "left",
+                      "fill": "#000000",
+                      "padding": "0",
+                      "placement": "end-right",
+                      "visible": false,
+                      "fontSize": 10,
+                      "fontStyle": "normal",
+                      "fontFamily": "Arial",
+                      "fontVariant": "normal"
+                    }
+                  }
+                ],
+                "extensionPoints": [
+                  {
+                    "extensionPoint": "beforeUpdate",
+                    "procedure": ""
+                  },
+                  {
+                    "extensionPoint": "update",
+                    "procedure": "UpdateCompartment"
+                  },
+                  {
+                    "extensionPoint": "afterUpdate",
+                    "procedure": ""
+                  },
+                  {
+                    "extensionPoint": "dynamicPrefix",
+                    "procedure": ""
+                  },
+                  {
+                    "extensionPoint": "dynamicSuffix",
+                    "procedure": ""
+                  },
+                  {
+                    "extensionPoint": "dynamicDefaultValue",
+                    "procedure": ""
+                  },
+                  {
+                    "extensionPoint": "dynamicDropDown",
+                    "procedure": ""
+                  }
+                ],
+                "subCompartmentTypes": [
+                  {
+                    "_id": "45df628734cf48228f5535ee",
+                    "index": 1,
+                    "name": "AnnotationType",
+                    "extensionPoints": [
+                      {
+                        "extensionPoint": "dynamicDropDown",
+                        "procedure": "annotationTypesOwlgred"
+                      }
+                    ],
+                    "prefix": null,
+                    "suffix": ": ",
+                    "defaultValue": null,
+                    "inputType": {
+                      "type": "combobox"
+                    },
+                    "subCompartmentTypes": [],
+                    "label": "AnnotationType"
+                  },
+                  {
+                    "_id": "74074ef2d710b8cf046a1c2e",
+                    "index": 3,
+                    "name": "Value",
+                    "extensionPoints": [],
+                    "prefix": "\"",
+                    "suffix": "\"",
+                    "defaultValue": null,
+                    "inputType": {
+                      "type": "input",
+                      "inputType": "text"
+                    },
+                    "subCompartmentTypes": [],
+                    "label": "Value"
+                  },
+                  {
+                    "_id": "23edaafe312c8c686958ae75",
+                    "index": 4,
+                    "name": "Language",
+                    "extensionPoints": [
+                      {
+                        "extensionPoint": "dynamicDropDown",
+                        "procedure": "languageValuesOwlgred"
+                      }
+                    ],
+                    "prefix": "@",
+                    "suffix": null,
+                    "defaultValue": null,
+                    "inputType": {
+                      "type": "combobox"
+                    },
+                    "subCompartmentTypes": [],
+                    "label": "Language"
+                  }
+                ],
+                "type": "text",
+                "label": "Annotation"
               }
             }
           ],
@@ -20535,7 +21246,137 @@
             ],
             "lineType": "Orthogonal"
           },
-          "compartmentTypes": [],
+          "compartmentTypes": [
+            {
+              "object": {
+                "_id": "ifovqTJErqx57tVS2",
+                "toolId": "cHSidEZPTvZRSFFtZ",
+                "versionId": "EtJZ6WzJNMpthfpC3",
+                "diagramTypeId": "Ca5nHdCHmkBgxxSgd",
+                "diagramId": "YmsfLsQHNYsgFDJab",
+                "elementTypeId": "mNNxNLT8aRDkNbQXb",
+                "elementId": "rHTAgFFMb9X4i956f",
+                "index": 3,
+                "noRepresentation": false,
+                "tabIndex": 3,
+                "dialogTabId": "XegMASLdHtKs7YFQn",
+                "name": "Annotation",
+                "description": "",
+                "prefix": "",
+                "suffix": "",
+                "defaultValue": "",
+                "isObjectRepresentation": false,
+                "inputType": {
+                  "type": "custom",
+                  "templateName": "multiField"
+                },
+                "styles": [
+                  {
+                    "name": "Default",
+                    "id": "8ade2e76a87d4dffbcda23e6",
+                    "style": {
+                      "align": "left",
+                      "fill": "#000000",
+                      "padding": "0",
+                      "placement": "end-right",
+                      "visible": false,
+                      "fontSize": 10,
+                      "fontStyle": "normal",
+                      "fontFamily": "Arial",
+                      "fontVariant": "normal"
+                    }
+                  }
+                ],
+                "extensionPoints": [
+                  {
+                    "extensionPoint": "beforeUpdate",
+                    "procedure": ""
+                  },
+                  {
+                    "extensionPoint": "update",
+                    "procedure": "UpdateCompartment"
+                  },
+                  {
+                    "extensionPoint": "afterUpdate",
+                    "procedure": ""
+                  },
+                  {
+                    "extensionPoint": "dynamicPrefix",
+                    "procedure": ""
+                  },
+                  {
+                    "extensionPoint": "dynamicSuffix",
+                    "procedure": ""
+                  },
+                  {
+                    "extensionPoint": "dynamicDefaultValue",
+                    "procedure": ""
+                  },
+                  {
+                    "extensionPoint": "dynamicDropDown",
+                    "procedure": ""
+                  }
+                ],
+                "subCompartmentTypes": [
+                  {
+                    "_id": "4ce26027275808ec9abcd9a3",
+                    "index": 1,
+                    "name": "AnnotationType",
+                    "extensionPoints": [
+                      {
+                        "extensionPoint": "dynamicDropDown",
+                        "procedure": "annotationTypesOwlgred"
+                      }
+                    ],
+                    "prefix": null,
+                    "suffix": ": ",
+                    "defaultValue": null,
+                    "inputType": {
+                      "type": "combobox"
+                    },
+                    "subCompartmentTypes": [],
+                    "label": "AnnotationType"
+                  },
+                  {
+                    "_id": "4c058df9f14f9de0e587e56a",
+                    "index": 3,
+                    "name": "Value",
+                    "extensionPoints": [],
+                    "prefix": "\"",
+                    "suffix": "\"",
+                    "defaultValue": null,
+                    "inputType": {
+                      "type": "input",
+                      "inputType": "text"
+                    },
+                    "subCompartmentTypes": [],
+                    "label": "Value"
+                  },
+                  {
+                    "_id": "a50c7f34faea15e95a29b824",
+                    "index": 4,
+                    "name": "Language",
+                    "extensionPoints": [
+                      {
+                        "extensionPoint": "dynamicDropDown",
+                        "procedure": "languageValuesOwlgred"
+                      }
+                    ],
+                    "prefix": "@",
+                    "suffix": null,
+                    "defaultValue": null,
+                    "inputType": {
+                      "type": "combobox"
+                    },
+                    "subCompartmentTypes": [],
+                    "label": "Language"
+                  }
+                ],
+                "type": "text",
+                "label": "Annotation"
+              }
+            }
+          ],
           "dialog": [
             {
               "_id": "XegMASLdHtKs7YFQn",

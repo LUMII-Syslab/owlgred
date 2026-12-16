@@ -77,6 +77,7 @@ Meteor.methods({
 		"rdfs:seeAlso": ns.rdfs('seeAlso'),
 		"rdfs:isDefinedBy": ns.rdfs('isDefinedBy'),
 		"owl:versionInfo": ns.owl('versionInfo'),
+		"owl:deprecated": ns.owl('deprecated'),
 		"owl:priorVersion": ns.owl('priorVersion'),
 		"owl:backwardCompatibleWith": ns.owl('backwardCompatibleWith'),
 		"owl:incompatibleWith": ns.owl('incompatibleWith'),
@@ -178,9 +179,9 @@ Meteor.methods({
       const operands = axiom.axiom;
       const writeRows = subject => {
         for (const {axiomSymbol,axiom: value,datatype,language} of axiom.annotations) {
-          const object = value.IRI ? individualTerm(value.IRI) :
-            $rdf.literal(value.value, language || (datatype ? $rdf.sym(datatype) : undefined));
-          add(subject,axiomSymbol,object);
+          const object = makeQualifierLiteral_RDFlib($rdf, {...value, type: datatype, language}, individualTerm);
+          const property = annotationPropertyTypes[axiomSymbol] || $rdf.sym(axiomSymbol);
+          store.add(subject,property,object);
         }
       };
       const triple = (subject,predicate,object) => {
@@ -1695,6 +1696,7 @@ function predFromAxiomSymbol(axiomSymbol) {
 		"rdfs:seeAlso": ns.rdfs('seeAlso'),
 		"rdfs:isDefinedBy": ns.rdfs('isDefinedBy'),
 		"owl:versionInfo": ns.owl('versionInfo'),
+		"owl:deprecated": ns.owl('deprecated'),
 		"owl:priorVersion": ns.owl('priorVersion'),
 		"owl:backwardCompatibleWith": ns.owl('backwardCompatibleWith'),
 		"owl:incompatibleWith": ns.owl('incompatibleWith'),

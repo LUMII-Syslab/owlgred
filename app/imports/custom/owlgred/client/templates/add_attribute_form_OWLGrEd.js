@@ -4,7 +4,7 @@ import { Elements, Compartments, CompartmentTypes  } from '/imports/db/platform/
 import { process_sub_compart_types } from '/imports/platform/client/templates/diagrams/dialog/subCompartments'
 import { Dialog } from '/imports/platform/client/js/interpretator/Dialog'
 import { Utilities } from '/imports/platform/client/js/utilities/utils.js'
-import { Create_OWLGrEd_Element } from '../js/OWLGrEd_Element.js';
+import { Create_OWLGrEd_Element } from '../js/shared/OWLGrEd_Element.js';
 import { autoCompletionTypeExpression } from '../js/autoCompletion_OWLGrEd.js';
 
 import './add_attribute_form_OWLGrEd.html'

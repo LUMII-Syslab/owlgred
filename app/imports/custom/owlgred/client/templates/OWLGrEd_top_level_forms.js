@@ -8,6 +8,15 @@ import { Utilities, reset_variable } from '../../../../platform/client/js/utilit
 const OWLGrEdToolGroup = 'OWLGrEd';
 const OWLGrEdToolGroupName = 'OWLGrEd';
 
+const qualifierImportDefaults = {
+  showPropertyQualifiers: true,
+  showPropertyQualifiersFromAnnotations: true,
+  showPropertyQualifiersFromRdf12: true,
+  showAssertionQualifiers: true,
+  showAssertionQualifiersFromAnnotations: true,
+  showAssertionQualifiersFromRdf12: true
+};
+
 Template.OWLGRED_structureRibbon_button.helpers({
   isOWLGRED: function() {
   	var tool = Tools.findOne({toolGroup: OWLGrEdToolGroup,isDeprecated: {$ne: true}});
@@ -108,6 +117,7 @@ Template.OWLGRED_createProjectModal.events({
 					};
 					
 			let OWLGrEdimportParameters = {
+				...qualifierImportDefaults,
 				"showOntoAnnotations": true,
 				"showAnnotationPropertyDefs": true,
 				"showDataTypes": true,
@@ -337,7 +347,7 @@ Template.OWLGRED_ontologySettings.onRendered(async function () {
 		settings = {};
 	  }
 
-	  applySettingsToForm(settings);
+	  applySettingsToForm({...qualifierImportDefaults, ...settings});
 	};
 
   // When modal is shown, load from project and fill inputs
